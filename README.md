@@ -40,11 +40,11 @@ Each agent supports a different upstream hook protocol. `imgskim` aligns strictl
 
 | Encoder | Output | Directly Supported Input Formats | Notes |
 | :--- | :--- | :--- | :--- |
-| `cwebp` (recommended) | `.webp` | PNG, JPEG, WebP, TIFF | Fastest & smallest output; install via `brew install webp` or `apt install webp`. |
+| `cwebp` (recommended) | `.webp` | PNG, JPEG, WebP, TIFF (build-dependent) | Install via `brew install webp` or `apt install webp`. On macOS, `sips` decodes TIFF when `cwebp` lacks TIFF support. |
 | `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Automatic macOS fallback when `cwebp` is absent, and pre-decoder for HEIC/GIF/BMP. |
 | `ffmpeg` (Linux/macOS fallback) | `.webp` | PNG, JPEG, WebP, GIF, BMP, TIFF | Invoked with `-nostdin -protocol_whitelist file` and explicit image demuxers after magic-byte header validation. |
 
-> **Linux note:** Without macOS `sips`, `cwebp` handles PNG/JPEG/WebP/TIFF directly and `ffmpeg` can handle GIF/BMP as well. HEIC/HEIF on Linux without `sips` safely returns `reason: "unsupported_format"` without touching the original file.
+> **Linux**　`cwebp` handles PNG/JPEG/WebP directly. An `ffmpeg` build with WebP encoding can also handle GIF/BMP/TIFF. HEIC/HEIF on Linux without `sips` safely returns `reason: "unsupported_format"` without touching the original file.
 
 ## Quick Start
 

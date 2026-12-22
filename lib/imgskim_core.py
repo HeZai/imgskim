@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from imgskim_common import (
@@ -58,6 +59,24 @@ def find_executable(name, extra_dirs=_STANDARD_BIN_DIRS):
 def find_cwebp():
     """查找 cwebp 可执行文件。"""
     return find_executable("cwebp")
+
+
+@lru_cache(maxsize=4)
+def _cwebp_has_tiff(executable):
+    """只读取构建时生成的格式列表，帮助正文在未编入 TIFF 时也会提到 TIFF。"""
+    try:
+        help_text = subprocess.check_output([executable, "-longhelp"], stderr=subprocess.STDOUT, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    _, marker, formats = help_text.partition(b"Supported input formats:")
+    # 旧版没有格式列表时保留原有直转行为。
+    return not marker or b"TIFF" in formats
+
+
+def _cwebp_direct(executable, ext):
+    if ext in (".tif", ".tiff"):
+        return _cwebp_has_tiff(executable)
+    return ext in CWEBP_DIRECT_EXTS
 
 
 def find_sips():
@@ -288,7 +307,7 @@ def _select_encoder(ext, img_format):
     sips = find_sips()
     cwebp = find_cwebp()
     ffmpeg = find_ffmpeg()
-    if cwebp and (ext in CWEBP_DIRECT_EXTS or sips):
+    if cwebp and (sips or _cwebp_direct(cwebp, ext)):
         return ("cwebp", cwebp), None
     if sips:
         return ("sips", sips), None
@@ -481,7 +500,7 @@ def slim_image(
         else:
             with tempfile.TemporaryDirectory(dir=work_parent) as work:
                 source = real_in
-                if encoder[0] == "cwebp" and ext not in CWEBP_DIRECT_EXTS:
+                if encoder[0] == "cwebp" and not _cwebp_direct(encoder[1], ext):
                     source = Path(work) / "source.png"
                     run_encoder([sips, "-s", "format", "png", real_in, "--out", os.fspath(source)], deadline)
                     size = read_dims_fast(source)
@@ -626,7 +645,11 @@ def run_doctor(repo_root=None):
     ffmpeg_ok = bool(ffmpeg) and _ffmpeg_can_encode_webp(ffmpeg)
 
     encoders = {
-        "cwebp": {"available": bool(cwebp), "path": cwebp, "formats": sorted(CWEBP_DIRECT_EXTS)},
+        "cwebp": {
+            "available": bool(cwebp),
+            "path": cwebp,
+            "formats": sorted(ext for ext in CWEBP_DIRECT_EXTS if cwebp and _cwebp_direct(cwebp, ext)),
+        },
         "sips": {"available": bool(sips), "path": sips, "formats": sorted(MIME_BY_EXT.keys())},
         "ffmpeg": {
             "available": ffmpeg_ok,

@@ -174,21 +174,36 @@ class ImgskimTests(unittest.TestCase):
         path = self.root / "input.tif"
         path.write_bytes(tiff())
         slim = API["slim_image"]
-        with patch.dict(slim.__globals__, find_sips=lambda: None):
+        # 用实际编码结果独立核对当前 cwebp 的 TIFF 支持。
+        probe = subprocess.run(
+            [API["find_cwebp"](), "-quiet", str(path), "-o", self.root / "probe.webp"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        with patch.dict(slim.__globals__, find_sips=lambda: None, find_ffmpeg=lambda: None):
+            if probe.returncode and "TIFF support not compiled" in probe.stderr:
+                self.assertEqual(slim(str(path))["reason"], "unsupported_format")
+                return
+            self.assertEqual(probe.returncode, 0, probe.stderr)
             for _ in range(2):
                 result = slim(str(path))
-                if not result["changed"]:
-                    # 同一份 TIFF 在不同构建的 cwebp 上可能表现不同，失败时保留编码器诊断。
-                    probe = subprocess.run(
-                        [API["find_cwebp"](), "-quiet", str(path), "-o", os.devnull],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    self.fail(f"TIFF 转码失败 {result}，直接运行 cwebp 返回 {probe.returncode} {probe.stderr}")
+                self.assertTrue(result["changed"], result)
                 self.assertEqual(tuple(result["orig_dims"]), (1600, 200))
                 self.assertEqual(tuple(result["new_dims"]), (1280, 160))
             self.assertEqual(tuple(slim(str(path), no_resize=True)["new_dims"]), (1600, 200))
+
+    @unittest.skipUnless(HAS_WEBP and API["find_sips"](), "需要 cwebp 和 sips")
+    def test_tiff_uses_sips_when_cwebp_lacks_tiff(self):
+        path = self.root / "input.tif"
+        path.write_bytes(tiff())
+        slim = API["slim_image"]
+        with patch.dict(slim.__globals__, _cwebp_has_tiff=lambda executable: False):
+            result = slim(str(path))
+        self.assertTrue(result["changed"], result)
+        self.assertEqual(result["encoder"], "cwebp")
+        self.assertEqual(tuple(result["new_dims"]), (1280, 160))
+        self.assertEqual(path.read_bytes(), tiff())
 
     def test_read_and_warn_do_not_approve(self):
         payload = {"tool_input": {"file_path": str(self.source)}}

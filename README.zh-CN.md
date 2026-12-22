@@ -40,11 +40,11 @@ Prompt Caching 只省 Token 费用，不省上行流量。无状态 HTTP 重放�
 
 | 编码器 | 输出格式 | 直接支持的输入格式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `cwebp`（推荐） | `.webp` | PNG、JPEG、WebP、TIFF | 速度最快、体积最小；可通过 `brew install webp` 或 `apt install webp` 安装。 |
+| `cwebp`（推荐） | `.webp` | PNG、JPEG、WebP、TIFF（取决于构建） | 可通过 `brew install webp` 或 `apt install webp` 安装。若构建不支持 TIFF，macOS 会先用 `sips` 解码。 |
 | `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | macOS 缺 `cwebp` 时的自动回退，也用于预解码 HEIC/GIF/BMP。 |
 | `ffmpeg`（Linux/macOS 回退） | `.webp` | PNG、JPEG、WebP、GIF、BMP、TIFF | 先校验图片头魔数，再以 `-nostdin -protocol_whitelist file` 和显式图片解复用器调用，仅允许本地图片输入。 |
 
-> **Linux 说明：** Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP/TIFF，`ffmpeg` 可补充处理 GIF/BMP；HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
+> **Linux 说明**　Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP，具备 WebP 编码能力的 `ffmpeg` 可补充处理 GIF/BMP/TIFF。HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
 
 ## 快速开始
 
