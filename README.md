@@ -114,6 +114,25 @@ imgskim --reset-stats --dry-run
 imgskim --reset-stats
 ```
 
+### When imgskim keeps the original
+
+The CLI, Codex, and Claude Code use a copy only if its actual file size is **at least 5% smaller** than the original. This includes resized images and cache hits. For a 1,000-byte original, 950 bytes qualifies and 951 bytes does not.
+
+If no candidate meets the threshold, the CLI returns the original path, dimensions, and byte count with `changed=false` and `reason=no_gain`. It publishes no copy, even with `--output-dir`. The original may exceed the target long edge. Hooks leave the path or inline image unchanged. MCP `offload` still saves the original bytes.
+
+### Adaptive lossless WebP for PNGs
+
+The first pass uses the normal (1280px, q78) or detail (2048px, q85) settings, including any size or quality overrides. Only when a PNG misses the 5% threshold and `cwebp` is available does imgskim retry once with `-z 7`, reading the original PNG again. Both passes share one timeout and the same resize policy. Lossless encoding preserves the **resized pixels**. With `--no-resize` or MCP computer-use, both passes keep the original dimensions and coordinates. If the retry fails, runs out of time, or misses the threshold, imgskim keeps the original.
+
+The [synthetic regression samples](tests/png_samples.py) were measured on macOS with `cwebp 1.6.0` at 2560×1440 → 2048×1152. Times are medians of seven runs without cache hits, excluding image generation.
+
+| Sample | PNG | First pass (q85) | Final WebP | First pass / total time |
+| --- | ---: | ---: | ---: | ---: |
+| Nine charts | 134.8 KiB | 202.5 KiB | 93.8 KiB (−30.5%) | 104 / 221 ms |
+| Code screenshot | 152.7 KiB | 112.0 KiB | 112.0 KiB (−26.6%) | 90 / 90 ms |
+
+The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/3) measured 143.9 → 203.9 → 98.5 KiB in about 225 ms. Results vary by image, encoder build, and machine.
+
 ## Configuration & Bypass
 
 - **Per-file bypass:** include `.orig.` in the filename (e.g. `frame.orig.png`), including symlink targets.
@@ -147,6 +166,8 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 | `AGENT_FULLPAGE_ACTION` | `IMGSKIM_FULLPAGE_ACTION` |
 
 ## Cache Cleanup
+
+The CLI and Codex reuse qualifying copies for unchanged local files. By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
 
 **Automatic cleanup is off by default.** By default, `imgskim` stores private copies in a user-private cache root (`XDG_CACHE_HOME`, `~/Library/Caches`, or `~/.cache`, falling back to the system temp directory) under `imgskim-<UID>/` with directory mode `0700` and file mode `0600` (with safe non-POSIX degradation). Set `IMGSKIM_CACHE_DIR` to choose a custom parent directory.
 

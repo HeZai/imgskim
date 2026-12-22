@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from imgskim_common import EXT_BY_MIME, bypass, debug_log, image_limits  # noqa: E402
+from imgskim_common import EXT_BY_MIME, bypass, debug_log, image_limits, record_stats  # noqa: E402
 from imgskim_hook import shrink_bytes  # noqa: E402
 
 _SMALL_LOSSY_MIMES = {"image/jpeg", "image/jpg", "image/webp"}
@@ -86,8 +86,9 @@ def main():
         raw = base64.b64decode(b64_str, validate=True)
     except (TypeError, ValueError):
         return
-    result = shrink_bytes(raw, mime, source_path=full_path)
+    result = shrink_bytes(raw, mime, source_path=full_path, track_stats=False)
     if not result:
+        record_stats({"changed": False})
         return
 
     data, info = result
@@ -101,6 +102,7 @@ def main():
         or not isinstance(new_dims, (list, tuple))
         or len(new_dims) != 2
     ):
+        record_stats({"changed": False})
         return
 
     raw_dims = file_obj.get("dimensions")
@@ -115,6 +117,7 @@ def main():
         type=out_mime,
         dimensions=dimensions,
     )
+    record_stats(info)
     print(
         json.dumps(
             {

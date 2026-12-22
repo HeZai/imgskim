@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from functools import cached_property
 from pathlib import Path
 
 try:
@@ -171,6 +172,11 @@ def matches_keywords(path, keywords, *, real_path=None):
     return any(pat.search(p) for p in paths for pat in patterns)
 
 
+def has_byte_savings(original_bytes: int, candidate_bytes: int) -> bool:
+    """候选文件至少节省 5% 才可采用，整数比较避免临界值舍入。"""
+    return 0 < candidate_bytes * 100 <= original_bytes * 95
+
+
 def image_limits(path, *, real_path=None):
     """根据路径关键词返回档位（detail/normal）、最大长边与编码质量。"""
     keywords = resolve_keywords("IMGSKIM_DETAIL_KEYWORDS", DEFAULT_DETAIL_KEYWORDS)
@@ -296,6 +302,60 @@ def _cache_ttl_hours(override=None):
     return validate_int_range(override, name, min_value=CACHE_TTL_RANGE[0], max_value=CACHE_TTL_RANGE[1])
 
 
+def _input_file_ids(paths):
+    """按文件身份保护整批输入，包括通过硬链接或软链接引用的缓存图片。"""
+    protected = set()
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # 身份不完整时，不能删除或覆盖任何已有文件。
+            return None
+        protected.add((st.st_dev, st.st_ino))
+    return protected
+
+
+class BatchInputs:
+    """清理和刷新按需共享本批输入的文件身份，包括无法完整确认的结果。"""
+
+    def __init__(self, paths):
+        self.paths = paths
+
+    @cached_property
+    def file_ids(self):
+        return _input_file_ids(self.paths)
+
+
+def _protected_ids(source, paths):
+    protected = paths.file_ids if isinstance(paths, BatchInputs) else _input_file_ids(paths)
+    if protected is not None and source is not None:
+        protected.add((source.st_dev, source.st_ino))
+    return protected
+
+
+def cache_target(cache, digest, extension, source, protected_paths, cached_dimensions):
+    """返回合格副本的路径、体积和尺寸，未命中时选择安全的发布路径。"""
+    while True:
+        target = cache / f"skim-{digest}{extension}"
+        try:
+            current = target.lstat()
+        except FileNotFoundError:
+            return target, 0, None
+        if not stat.S_ISREG(current.st_mode):
+            raise PermissionError("缓存目标必须是普通文件")
+        if has_byte_savings(source.st_size, current.st_size):
+            dims = cached_dimensions(target)
+            if dims:
+                return target, current.st_size, dims
+        # 不合格的缓存也可能是本批输入。无法排除冲突时换用稳定的备用文件名。
+        protected = _protected_ids(source, protected_paths)
+        if protected is not None and (current.st_dev, current.st_ino) not in protected:
+            return target, 0, None
+        digest = hashlib.sha256(digest.encode("ascii")).hexdigest()[:16]
+
+
 def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_remove=REMOVE_LIMIT_DEFAULT):
     """按需清理过期缓存文件：限制单次 stat() 预算与删除上限，并通过游标保证跨次持续推进。
 
@@ -309,18 +369,9 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
     except ValueError:
         return 0
 
-    # 按文件身份保护整批输入，包括通过硬链接或软链接引用的缓存图片。
-    protected = set()
-    if source is not None:
-        protected.add((source.st_dev, source.st_ino))
-    for path in protected_paths:
-        try:
-            st = os.stat(path)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return 0
-        protected.add((st.st_dev, st.st_ino))
+    protected = _protected_ids(source, protected_paths)
+    if protected is None:
+        return 0
 
     stat_limit = (
         max_scan

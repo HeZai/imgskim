@@ -1,5 +1,6 @@
 """各端共用的进程内/子进程转码调用与内联图片压缩。"""
 
+import hashlib
 import json
 import os
 import shutil
@@ -8,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, image_limits, record_stats, stats_dir_path
+from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, has_byte_savings, image_limits, record_stats
 from imgskim_core import slim_image
 
 # 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
@@ -26,14 +27,11 @@ def resolve_imgskim():
     return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
 
 
-def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS, track_stats=True):
+def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS):
     """通过外部 CLI 子进程执行压缩，保留 IMGSKIM_BIN 覆盖与超时隔离。"""
-    env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))))
-    if not track_stats:
-        env["IMGSKIM_STATS"] = "0"
+    # 旧版 CLI 可能返回收益不足的副本，在当前 Hook 验收后再统计。
+    env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))), IMGSKIM_STATS="0")
     if cache_root:
-        # 将持久化统计目录与单次转码临时缓存目录分离，避免统计随临时目录被清除。
-        env.setdefault("IMGSKIM_STATS_DIR", str(stats_dir_path()))
         env["IMGSKIM_CACHE_DIR"] = cache_root
     try:
         output = subprocess.check_output(
@@ -44,11 +42,17 @@ def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECO
             timeout=remaining,
         )
         result = json.loads(output)
+        if isinstance(result, dict) and result.get("changed") and isinstance(result.get("path"), str):
+            orig_bytes = os.path.getsize(path)
+            new_bytes = os.path.getsize(result["path"])
+            if has_byte_savings(orig_bytes, new_bytes) and os.path.isfile(result["path"]):
+                # 外部程序可能把完整路径放在编码器名称中，统计仅使用固定名称。
+                encoder = result.get("encoder")
+                if encoder not in ("cwebp", "ffmpeg", "sips"):
+                    encoder = "external"
+                return dict(result, orig_bytes=orig_bytes, new_bytes=new_bytes, encoder=encoder)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         debug_log("external_imgskim_failed", path=path, error=type(exc).__name__)
-        return None
-    if isinstance(result, dict) and result.get("changed") and isinstance(result.get("path"), str):
-        return result
     return None
 
 
@@ -60,8 +64,11 @@ def run_imgskim(
     min_bytes=200000,
     no_resize=False,
     cache_root=None,
+    content_digest=None,
+    inline_temp_dir=None,
     deadline=None,
     skip_cleanup=False,
+    protected_paths=(),
     track_stats=True,
 ):
     """默认进程内复用共享编码核心；显式设置 IMGSKIM_BIN 时保留外部进程调用。"""
@@ -83,9 +90,10 @@ def run_imgskim(
             cli_opts.extend(["--min-bytes", str(min_bytes)])
         if no_resize:
             cli_opts.append("--no-resize")
-        return _run_external_imgskim(
-            path, cli_opts, cache_root=cache_root, remaining=remaining, track_stats=track_stats
-        )
+        result = _run_external_imgskim(path, cli_opts, cache_root=cache_root, remaining=remaining)
+        if track_stats:
+            record_stats(result or {"changed": False})
+        return result
 
     # 默认进程内调用，避免每次 Hook 启动额外 Python 解释器。
     encode_deadline = min(effective_deadline - 0.5, now + ENCODE_SECONDS)
@@ -98,7 +106,10 @@ def run_imgskim(
             no_resize=no_resize,
             deadline=encode_deadline,
             cache_dir=cache_root,
+            content_digest=content_digest,
+            inline_temp_dir=inline_temp_dir,
             skip_cleanup=skip_cleanup,
+            protected_paths=protected_paths,
             track_stats=track_stats,
         )
     except (OSError, ValueError) as exc:
@@ -110,7 +121,7 @@ def run_imgskim(
     return None
 
 
-def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None):
+def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None, track_stats=True, reuse_cache=True):
     """将内联图片字节写入临时私有目录并转码，返回压缩后的字节与元信息。"""
     if not isinstance(mime, str):
         return None
@@ -126,7 +137,8 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None)
     else:
         min_bytes = 100000
 
-    # 内联图片没有可复用的源路径。输入和中间缓存随本次调用一起释放。
+    # 原始字节只写入本次临时目录。外部 CLI 及单独落盘的 MCP 图片不持久化中间副本。
+    reuse_cache = reuse_cache and not os.environ.get("IMGSKIM_BIN")
     try:
         with tempfile.TemporaryDirectory(prefix="imgskim-") as work:
             with tempfile.NamedTemporaryFile(dir=work, suffix=ext) as source:
@@ -138,18 +150,23 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None)
                     quality=quality,
                     min_bytes=min_bytes,
                     no_resize=no_resize,
-                    cache_root=work,
+                    cache_root=None if reuse_cache else work,
+                    content_digest=hashlib.sha256(raw).digest() if reuse_cache else None,
+                    inline_temp_dir=Path(work) if reuse_cache else None,
                     deadline=deadline,
-                    skip_cleanup=True,
+                    skip_cleanup=not source_path,
+                    protected_paths=(source_path,) if source_path else (),
                     track_stats=False,
                 )
                 if result:
                     data = Path(result["path"]).read_bytes()
-                    # 只有被采用的内联结果才计入节省量，进程内与外部编码均在此统计一次。
-                    if 0 < len(data) < len(raw) and isinstance(result.get("mime"), str):
-                        record_stats(dict(result, orig_bytes=len(raw), new_bytes=len(data)))
+                    if has_byte_savings(len(raw), len(data)) and isinstance(result.get("mime"), str):
+                        result.update(orig_bytes=len(raw), new_bytes=len(data))
+                        if track_stats:
+                            record_stats(result)
                         return data, result
     except OSError:
         pass
-    record_stats({"changed": False})
+    if track_stats:
+        record_stats({"changed": False})
     return None
