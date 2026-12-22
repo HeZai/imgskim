@@ -114,6 +114,12 @@ imgskim --reset-stats --dry-run
 imgskim --reset-stats
 ```
 
+### When imgskim keeps the original
+
+The CLI, Codex, and Claude Code use a copy only if its actual file size is **at least 5% smaller** than the original. This includes resized images and cache hits. For a 1,000-byte original, 950 bytes qualifies and 951 bytes does not.
+
+If no candidate meets the threshold, the CLI returns the original path, dimensions, and byte count with `changed=false` and `reason=no_gain`. It publishes no copy, even with `--output-dir`. The original may exceed the target long edge. Hooks leave the path or inline image unchanged. MCP `offload` still saves the original bytes.
+
 ## Configuration & Bypass
 
 - **Per-file bypass:** include `.orig.` in the filename (e.g. `frame.orig.png`), including symlink targets.

@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, image_limits, record_stats, stats_dir_path
+from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, has_byte_savings, image_limits, record_stats
 from imgskim_core import slim_image
 
 # 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
@@ -26,14 +26,11 @@ def resolve_imgskim():
     return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
 
 
-def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS, track_stats=True):
+def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS):
     """通过外部 CLI 子进程执行压缩，保留 IMGSKIM_BIN 覆盖与超时隔离。"""
-    env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))))
-    if not track_stats:
-        env["IMGSKIM_STATS"] = "0"
+    # 旧版 CLI 可能返回收益不足的副本，在当前 Hook 验收后再统计。
+    env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))), IMGSKIM_STATS="0")
     if cache_root:
-        # 将持久化统计目录与单次转码临时缓存目录分离，避免统计随临时目录被清除。
-        env.setdefault("IMGSKIM_STATS_DIR", str(stats_dir_path()))
         env["IMGSKIM_CACHE_DIR"] = cache_root
     try:
         output = subprocess.check_output(
@@ -44,11 +41,13 @@ def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECO
             timeout=remaining,
         )
         result = json.loads(output)
+        if isinstance(result, dict) and result.get("changed") and isinstance(result.get("path"), str):
+            orig_bytes = os.path.getsize(path)
+            new_bytes = os.path.getsize(result["path"])
+            if has_byte_savings(orig_bytes, new_bytes):
+                return dict(result, orig_bytes=orig_bytes, new_bytes=new_bytes)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         debug_log("external_imgskim_failed", path=path, error=type(exc).__name__)
-        return None
-    if isinstance(result, dict) and result.get("changed") and isinstance(result.get("path"), str):
-        return result
     return None
 
 
@@ -83,9 +82,10 @@ def run_imgskim(
             cli_opts.extend(["--min-bytes", str(min_bytes)])
         if no_resize:
             cli_opts.append("--no-resize")
-        return _run_external_imgskim(
-            path, cli_opts, cache_root=cache_root, remaining=remaining, track_stats=track_stats
-        )
+        result = _run_external_imgskim(path, cli_opts, cache_root=cache_root, remaining=remaining)
+        if track_stats:
+            record_stats(result or {"changed": False})
+        return result
 
     # 默认进程内调用，避免每次 Hook 启动额外 Python 解释器。
     encode_deadline = min(effective_deadline - 0.5, now + ENCODE_SECONDS)
@@ -146,7 +146,7 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None)
                 if result:
                     data = Path(result["path"]).read_bytes()
                     # 只有被采用的内联结果才计入节省量，进程内与外部编码均在此统计一次。
-                    if 0 < len(data) < len(raw) and isinstance(result.get("mime"), str):
+                    if has_byte_savings(len(raw), len(data)) and isinstance(result.get("mime"), str):
                         record_stats(dict(result, orig_bytes=len(raw), new_bytes=len(data)))
                         return data, result
     except OSError:

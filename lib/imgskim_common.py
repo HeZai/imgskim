@@ -171,6 +171,11 @@ def matches_keywords(path, keywords, *, real_path=None):
     return any(pat.search(p) for p in paths for pat in patterns)
 
 
+def has_byte_savings(original_bytes: int, candidate_bytes: int) -> bool:
+    """候选文件至少节省 5% 才可采用，整数比较避免临界值舍入。"""
+    return 0 < candidate_bytes * 100 <= original_bytes * 95
+
+
 def image_limits(path, *, real_path=None):
     """根据路径关键词返回档位（detail/normal）、最大长边与编码质量。"""
     keywords = resolve_keywords("IMGSKIM_DETAIL_KEYWORDS", DEFAULT_DETAIL_KEYWORDS)

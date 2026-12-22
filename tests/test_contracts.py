@@ -733,6 +733,121 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertNotIn("a.png", stats_raw)
         self.assertNotIn(str(self.cwd), stats_raw)
 
+    def use_padded_cwebp(self):
+        """为真实 WebP 补齐尾部字节，精确控制阈值附近的文件大小。"""
+        encoder = self.root / "cwebp"
+        encoder.write_text(
+            f"#!{sys.executable}\n"
+            "import os, subprocess, sys\n"
+            f"subprocess.run([{imgskim_core.find_cwebp()!r}, *sys.argv[1:]], check=True)\n"
+            "with open(sys.argv[sys.argv.index('-o') + 1], 'ab') as output:\n"
+            "    output.truncate(int(os.environ['TEST_BYTES']))\n"
+        )
+        encoder.chmod(0o700)
+        os.environ["PATH"] = f"{self.root}{os.pathsep}{os.environ['PATH']}"
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_cli_requires_at_least_five_percent_savings_with_or_without_resize(self):
+        self.use_padded_cwebp()
+        raw = make_png(1600, 100, compression=9).ljust(1000, b"\0")
+        self.local_png.write_bytes(raw)
+        for options in ([], ["--no-resize"]):
+            for size, accepted in [(949, True), (950, True), (951, False), (1000, False), (1001, False)]:
+                with self.subTest(options=options, size=size):
+                    out = self.root / f"out-{len(options)}-{size}"
+                    result = json.loads(
+                        invoke_script(
+                            CLI, self.local_png, *options, "--output-dir", out, "--json", TEST_BYTES=str(size)
+                        ).stdout
+                    )
+                    self.assertEqual(result["changed"], accepted)
+                    if accepted:
+                        self.assertEqual(Path(result["path"]).stat().st_size, size)
+                    else:
+                        self.assertEqual(result["reason"], "no_gain")
+                        self.assertEqual(result["path"], str(self.local_png))
+                        self.assertEqual(result["new_dims"], [1600, 100])
+                        self.assertEqual(result["new_bytes"], 1000)
+                        self.assertEqual(list(out.iterdir()), [])
+        self.assertEqual(self.local_png.read_bytes(), raw)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_batch_only_publishes_and_counts_qualified_exports(self):
+        self.use_padded_cwebp()
+        small = self.cwd / "small.png"
+        small.write_bytes(make_png(1600, 100, compression=9))
+        out = self.root / "out"
+        out.mkdir()
+        existing = out / "small.webp"
+        existing.write_bytes(b"existing")
+        os.environ.update(IMGSKIM_STATS="1", TEST_BYTES="1000")
+        batch = json.loads(invoke_script(CLI, self.cwd, "--output-dir", out, "--json").stdout)
+        changed, skipped = batch["results"]
+        self.assertTrue(changed["changed"])
+        self.assertFalse(skipped["changed"])
+        self.assertEqual((skipped["path"], skipped["reason"]), (str(small), "no_gain"))
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertEqual(set(out.iterdir()), {existing, Path(changed["path"])})
+        stats = imgskim_common.read_stats()
+        self.assertEqual((stats["total_runs"], stats["changed_runs"]), (2, 1))
+        self.assertEqual(stats["by_encoder"], {"cwebp": 1})
+        self.assertEqual(stats["saved_bytes"], len(self.png_bytes) - 1000)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_cli_replaces_oversized_legacy_cache_and_reuses_qualified_copy(self):
+        first = json.loads(invoke_script(CLI, self.local_png, "--json").stdout)
+        cached = Path(first["path"])
+        good = cached.read_bytes()
+        cached.write_bytes(good.ljust(len(self.png_bytes) + 1, b"\0"))
+        os.environ["IMGSKIM_STATS"] = "1"
+        refreshed = json.loads(invoke_script(CLI, self.local_png, "--json").stdout)
+        self.assertEqual(refreshed, first)
+        self.assertEqual(cached.read_bytes(), good)
+        os.utime(cached, (123456, 123456))
+        self.assertEqual(json.loads(invoke_script(CLI, self.local_png, "--json").stdout), refreshed)
+        self.assertEqual(cached.stat().st_mtime, 123456)
+        stats = imgskim_common.read_stats()
+        self.assertEqual((stats["total_runs"], stats["changed_runs"]), (2, 2))
+        self.assertEqual(stats["by_encoder"], {"cwebp": 2})
+        self.assertEqual(stats["saved_bytes"], 2 * (len(self.png_bytes) - len(good)))
+
+    def test_hooks_reject_external_copy_with_less_than_five_percent_savings(self):
+        # 模拟旧 CLI 按缩放结果改写，并故意让元数据与实际文件大小不同。
+        raw = make_png(1600, 100, compression=9).ljust(1000, b"\0")
+        self.local_png.write_bytes(raw)
+        copy = self.root / "copy.png"
+        copy.write_bytes(make_png(1280, 80, compression=9).ljust(951, b"\0"))
+        external = self.root / "imgskim"
+        result = {
+            "changed": True,
+            "path": str(copy),
+            "mime": "image/png",
+            "orig_dims": [1600, 100],
+            "new_dims": [1280, 80],
+            "orig_bytes": 1000,
+            "new_bytes": 800,
+            "encoder": "external",
+        }
+        external.write_text(f"#!{sys.executable}\nprint({json.dumps(result)!r})\n")
+        external.chmod(0o700)
+        os.environ.update(IMGSKIM_BIN=str(external), IMGSKIM_MCP_MIN_B64="0", IMGSKIM_STATS="1")
+        codex = {"cwd": str(self.cwd), "tool_input": {"path": self.local_png.name}}
+        read = {
+            "tool_input": {"file_path": self.local_png.name},
+            "tool_response": {"type": "image", "file": {"type": "image/png", "base64": b64(raw)}},
+        }
+        mcp = {"tool_response": [{"type": "image", "mimeType": "image/png", "data": b64(raw)}]}
+        for script, payload in [(CODEX, codex), (READ, read), (MCP, mcp)]:
+            with self.subTest(script=script):
+                self.assertFalse(invoke_script(script, payload=payload).stdout)
+        offload = invoke_script(MCP, payload=mcp, IMGSKIM_MCP_MODE="offload")
+        saved = next(imgskim_common.cache_dir_path().glob("mcp-*.png"))
+        self.assertIn(str(saved), offload.stdout)
+        self.assertEqual(saved.read_bytes(), raw)
+        stats = imgskim_common.read_stats()
+        self.assertEqual((stats["total_runs"], stats["changed_runs"], stats["saved_bytes"]), (4, 0, 0))
+        self.assertEqual(stats["by_encoder"], {})
+
     def test_linux_heic_without_sips_returns_unsupported_format(self):
         heic = self.cwd / "photo.heic"
         heic.write_bytes(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic")

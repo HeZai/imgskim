@@ -114,6 +114,12 @@ imgskim --reset-stats --dry-run  # 只检查是否有可重置的统计文件
 imgskim --reset-stats
 ```
 
+### 何时保留原图
+
+CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5%** 的副本。缩放和命中缓存时也按同一标准判断。原图为 1000 字节时，950 字节的副本可用，951 字节的副本会被拒绝。
+
+候选均未达标时，CLI 返回原路径、原始尺寸和字节数，JSON 中为 `changed=false`、`reason=no_gain`。即使指定 `--output-dir` 也不会输出副本，此时原图长边可能超过目标值。Hook 保留原路径或内联图片，MCP 的 `offload` 模式仍会保存原图。
+
 ## 配置与旁路
 
 - **单文件跳过压缩**：文件名（含软链接目标）包含 `.orig.`（如 `frame.orig.png`）即可原图直出。

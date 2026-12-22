@@ -24,6 +24,7 @@ from imgskim_common import (
     cleanup_cache,
     debug_log,
     env_int,
+    has_byte_savings,
     image_limits,
     is_env_bypassed,
     private_cache,
@@ -476,10 +477,8 @@ def slim_image(
     sips = find_sips()
     try:
         if output_dir is not None:
-            out_dir = _prepare_output_dir(output_dir)
+            work_parent = _prepare_output_dir(output_dir)
             out_path = None
-            work_parent = out_dir
-            use_cache_hit = False
         else:
             cache = private_cache(cache_dir=cache_dir)
             if not skip_cleanup:
@@ -488,15 +487,13 @@ def slim_image(
             if out_path.is_symlink():
                 return unchanged("unsafe_cache")
             work_parent = cache
-            use_cache_hit = out_path.is_file()
 
-        if use_cache_hit:
+        # 旧版可能缓存了比原图更大的缩放副本。未达标时重新编码，只用合格结果替换它。
+        new_bytes = out_path.stat().st_size if out_path is not None and out_path.is_file() else 0
+        if has_byte_savings(st.st_size, new_bytes):
             dims = read_dims_fast(out_path)
-            new_bytes = out_path.stat().st_size
             if not all(dims) or (not no_resize and max(dims) > max_edge):
                 return unchanged("encode_failed")
-            if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
-                return unchanged("no_gain")
         else:
             with tempfile.TemporaryDirectory(dir=work_parent) as work:
                 source = real_in
@@ -515,12 +512,11 @@ def slim_image(
                 if not all(dims) or (not no_resize and max(dims) > max_edge):
                     return unchanged("encode_failed")
                 new_bytes = target.stat().st_size
-                # 先在临时目录判断压缩收益，未缩放且收益不足 5% 时直接放弃，绝不写入或删除目标目录文件。
-                if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
+                if not has_byte_savings(st.st_size, new_bytes):
                     return unchanged("no_gain")
                 target.chmod(0o600)
-                if output_dir is not None:
-                    out_path = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
+                if out_path is None:
+                    out_path = _publish_to_output_dir(target, work_parent, in_path, out_ext, digest)
                 else:
                     os.replace(target, out_path)
     except PermissionError:
