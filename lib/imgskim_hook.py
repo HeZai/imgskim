@@ -1,5 +1,6 @@
 """各端共用的进程内/子进程转码调用与内联图片压缩。"""
 
+import hashlib
 import json
 import os
 import shutil
@@ -44,8 +45,12 @@ def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECO
         if isinstance(result, dict) and result.get("changed") and isinstance(result.get("path"), str):
             orig_bytes = os.path.getsize(path)
             new_bytes = os.path.getsize(result["path"])
-            if has_byte_savings(orig_bytes, new_bytes):
-                return dict(result, orig_bytes=orig_bytes, new_bytes=new_bytes)
+            if has_byte_savings(orig_bytes, new_bytes) and os.path.isfile(result["path"]):
+                # 外部程序可能把完整路径放在编码器名称中，统计仅使用固定名称。
+                encoder = result.get("encoder")
+                if encoder not in ("cwebp", "ffmpeg", "sips"):
+                    encoder = "external"
+                return dict(result, orig_bytes=orig_bytes, new_bytes=new_bytes, encoder=encoder)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         debug_log("external_imgskim_failed", path=path, error=type(exc).__name__)
     return None
@@ -59,8 +64,10 @@ def run_imgskim(
     min_bytes=200000,
     no_resize=False,
     cache_root=None,
+    content_digest=None,
     deadline=None,
     skip_cleanup=False,
+    protected_paths=(),
     track_stats=True,
 ):
     """默认进程内复用共享编码核心；显式设置 IMGSKIM_BIN 时保留外部进程调用。"""
@@ -98,7 +105,9 @@ def run_imgskim(
             no_resize=no_resize,
             deadline=encode_deadline,
             cache_dir=cache_root,
+            content_digest=content_digest,
             skip_cleanup=skip_cleanup,
+            protected_paths=protected_paths,
             track_stats=track_stats,
         )
     except (OSError, ValueError) as exc:
@@ -110,7 +119,7 @@ def run_imgskim(
     return None
 
 
-def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None):
+def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None, track_stats=True, reuse_cache=True):
     """将内联图片字节写入临时私有目录并转码，返回压缩后的字节与元信息。"""
     if not isinstance(mime, str):
         return None
@@ -126,7 +135,8 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None)
     else:
         min_bytes = 100000
 
-    # 内联图片没有可复用的源路径。输入和中间缓存随本次调用一起释放。
+    # 原始字节只写入本次临时目录。外部 CLI 及单独落盘的 MCP 图片不持久化中间副本。
+    reuse_cache = reuse_cache and not os.environ.get("IMGSKIM_BIN")
     try:
         with tempfile.TemporaryDirectory(prefix="imgskim-") as work:
             with tempfile.NamedTemporaryFile(dir=work, suffix=ext) as source:
@@ -138,18 +148,22 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None)
                     quality=quality,
                     min_bytes=min_bytes,
                     no_resize=no_resize,
-                    cache_root=work,
+                    cache_root=None if reuse_cache else work,
+                    content_digest=hashlib.sha256(raw).digest() if reuse_cache else None,
                     deadline=deadline,
-                    skip_cleanup=True,
+                    skip_cleanup=not source_path,
+                    protected_paths=(source_path,) if source_path else (),
                     track_stats=False,
                 )
                 if result:
                     data = Path(result["path"]).read_bytes()
-                    # 只有被采用的内联结果才计入节省量，进程内与外部编码均在此统计一次。
                     if has_byte_savings(len(raw), len(data)) and isinstance(result.get("mime"), str):
-                        record_stats(dict(result, orig_bytes=len(raw), new_bytes=len(data)))
+                        result.update(orig_bytes=len(raw), new_bytes=len(data))
+                        if track_stats:
+                            record_stats(result)
                         return data, result
     except OSError:
         pass
-    record_stats({"changed": False})
+    if track_stats:
+        record_stats({"changed": False})
     return None

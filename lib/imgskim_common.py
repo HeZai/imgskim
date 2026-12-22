@@ -301,6 +301,41 @@ def _cache_ttl_hours(override=None):
     return validate_int_range(override, name, min_value=CACHE_TTL_RANGE[0], max_value=CACHE_TTL_RANGE[1])
 
 
+def _input_file_ids(source, protected_paths):
+    """按文件身份保护整批输入，包括通过硬链接或软链接引用的缓存图片。"""
+    protected = set()
+    if source is not None:
+        protected.add((source.st_dev, source.st_ino))
+    for path in protected_paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        protected.add((st.st_dev, st.st_ino))
+    return protected
+
+
+def cache_target(cache, digest, extension, source, protected_paths):
+    """返回可复用的缓存及其体积，未命中时返回安全的发布路径和零字节。"""
+    protected = None
+    while True:
+        target = cache / f"skim-{digest}{extension}"
+        try:
+            current = target.lstat()
+        except FileNotFoundError:
+            return target, 0
+        if not stat.S_ISREG(current.st_mode):
+            raise PermissionError("缓存目标必须是普通文件")
+        if has_byte_savings(source.st_size, current.st_size):
+            return target, current.st_size
+        # 旧版超大缓存也可能是本批输入。冲突时换用稳定的备用文件名，后续仍可复用。
+        if protected is None:
+            protected = _input_file_ids(source, protected_paths)
+        if (current.st_dev, current.st_ino) not in protected:
+            return target, 0
+        digest = hashlib.sha256(digest.encode("ascii")).hexdigest()[:16]
+
+
 def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_remove=REMOVE_LIMIT_DEFAULT):
     """按需清理过期缓存文件：限制单次 stat() 预算与删除上限，并通过游标保证跨次持续推进。
 
@@ -314,18 +349,10 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
     except ValueError:
         return 0
 
-    # 按文件身份保护整批输入，包括通过硬链接或软链接引用的缓存图片。
-    protected = set()
-    if source is not None:
-        protected.add((source.st_dev, source.st_ino))
-    for path in protected_paths:
-        try:
-            st = os.stat(path)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return 0
-        protected.add((st.st_dev, st.st_ino))
+    try:
+        protected = _input_file_ids(source, protected_paths)
+    except OSError:
+        return 0
 
     stat_limit = (
         max_scan

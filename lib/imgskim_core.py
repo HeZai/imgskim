@@ -21,6 +21,7 @@ from imgskim_common import (
     QUALITY_RANGE,
     bypass,
     cache_status,
+    cache_target,
     cleanup_cache,
     debug_log,
     env_int,
@@ -390,6 +391,7 @@ def slim_image(
     dry_run=False,
     output_dir=None,
     cache_dir=None,
+    content_digest=None,
     skip_cleanup=False,
     protected_paths=(),
     track_stats=True,
@@ -473,25 +475,23 @@ def slim_image(
             **original,
         }
 
-    key = (real_in, st.st_mtime_ns, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
+    # 本地文件沿用旧缓存键，内联图片只按已授权的响应内容识别，不依赖临时路径。
+    identity = (real_in, st.st_mtime_ns) if content_digest is None else (content_digest, ext)
+    key = (*identity, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
     digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
     try:
         if output_dir is not None:
             work_parent = _prepare_output_dir(output_dir)
-            out_path = None
+            out_path, new_bytes = None, 0
         else:
             cache = private_cache(cache_dir=cache_dir)
             if not skip_cleanup:
                 cleanup_cache(cache, st, protected_paths=protected_paths)
-            out_path = cache / f"skim-{digest}{out_ext}"
-            if out_path.is_symlink():
-                return unchanged("unsafe_cache")
+            out_path, new_bytes = cache_target(cache, digest, out_ext, st, protected_paths)
             work_parent = cache
 
-        # 旧版可能缓存了比原图更大的缩放副本。未达标时重新编码，只用合格结果替换它。
-        new_bytes = out_path.stat().st_size if out_path is not None and out_path.is_file() else 0
-        if has_byte_savings(st.st_size, new_bytes):
+        if new_bytes:
             dims = read_dims_fast(out_path)
             if not all(dims) or (not no_resize and max(dims) > max_edge):
                 return unchanged("encode_failed")
