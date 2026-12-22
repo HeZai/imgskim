@@ -32,7 +32,7 @@ from imgskim_common import (
     validate_int_range,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
@@ -268,13 +268,14 @@ def build_ffmpeg_command(executable, source, target, fmt, size, max_edge, qualit
     return cmd
 
 
-def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_format=None):
+def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_format=None, lossless=False):
     """调用选定编码器执行转码，并验证输出图片尺寸。"""
     name, executable = encoder
     width, height = size
     resize = max_edge is not None and all(size) and max(size) > max_edge
     if name == "cwebp":
-        cmd = [executable, "-quiet", "-q", str(quality), "-m", "4"]
+        options = ["-z", "7"] if lossless else ["-q", str(quality), "-m", "4"]
+        cmd = [executable, "-quiet", *options]
         if resize:
             cmd += ["-resize", str(max_edge), "0"] if width >= height else ["-resize", "0", str(max_edge)]
         cmd += [os.fspath(source), "-o", os.fspath(target)]
@@ -512,6 +513,12 @@ def slim_image(
                 if not all(dims) or (not no_resize and max(dims) > max_edge):
                     return unchanged("encode_failed")
                 new_bytes = target.stat().st_size
+                if img_format == "png" and encoder[0] == "cwebp" and not has_byte_savings(st.st_size, new_bytes):
+                    # 复用原截止时间与缩放参数，从原图重试，绝不转码有损副本。
+                    retry_dims = encode(encoder, real_in, target, size, edge, quality, deadline, lossless=True)
+                    if retry_dims != dims:
+                        return unchanged("encode_failed")
+                    new_bytes = target.stat().st_size
                 if not has_byte_savings(st.st_size, new_bytes):
                     return unchanged("no_gain")
                 target.chmod(0o600)
