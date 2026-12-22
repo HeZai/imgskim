@@ -1,14 +1,17 @@
-"""等待与发布提交匹配的 main CI，仅查询 GitHub Actions。"""
+"""等待与发布提交匹配的 main CI，并在发布前复核同一次成功尝试。"""
 
 import json
+import os
 import subprocess
 import sys
 import time
 
+API_TIMEOUT = 30
+
 
 def records(endpoint, key, remaining):
     command = ["gh", "api", "--paginate", "--slurp", f"repos/{{owner}}/{{repo}}/actions/{endpoint}&per_page=100"]
-    pages = json.loads(subprocess.check_output(command, timeout=min(remaining, 30)))
+    pages = json.loads(subprocess.check_output(command, timeout=min(remaining, API_TIMEOUT)))
     items = [item for page in pages for item in page[key]]
     if not pages or any(page["total_count"] != len(items) for page in pages):
         raise RuntimeError(f"{key} 分页结果不完整")
@@ -113,9 +116,30 @@ def wait_for_ci(sha):
     raise RuntimeError(reason)
 
 
+def recheck_ci(sha, run_id, attempt):
+    run = latest_run(sha, API_TIMEOUT)
+    if run is None:
+        raise RuntimeError(f"缺少 {sha} 的 main push CI，无法复核运行 {run_id} 第 {attempt} 次尝试")
+    if (run["id"], run["run_attempt"]) != (run_id, attempt) or not passed(run):
+        raise RuntimeError(
+            f"发布前 main CI 已变化，初验时运行 {run_id} 第 {attempt} 次尝试成功，"
+            f"最新为 {run['html_url']} 第 {run['run_attempt']} 次尝试 ({run['conclusion'] or run['status']})"
+        )
+
+
 if __name__ == "__main__":
     try:
-        wait_for_ci(sys.argv[1])
+        if len(sys.argv) == 2:
+            run_id, attempt = wait_for_ci(sys.argv[1])
+            if output := os.environ.get("GITHUB_OUTPUT"):
+                with open(output, "a", encoding="utf-8") as stream:
+                    print(f"ci_run_id={run_id}", file=stream)
+                    print(f"ci_attempt={attempt}", file=stream)
+        else:
+            _, sha, run_id, attempt = sys.argv
+            if not run_id or not attempt:
+                raise RuntimeError("缺少已验证的 main CI 运行 ID 或尝试号")
+            recheck_ci(sha, int(run_id), int(attempt))
     except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as exc:
         sys.exit(
             f"无法确认完整 CI 通过 ({exc})。检查原 main push 运行，必要时重跑失败任务，全部通过后重跑完整 Release。"
