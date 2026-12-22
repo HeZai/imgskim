@@ -152,10 +152,10 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 | :--- | :--- | :--- |
 | `IMGSKIM_CACHE_CLEANUP` | `0` | Set to `1` to enable automatic cleanup |
 | `IMGSKIM_CACHE_TTL_HOURS` | `24` | Retention in whole hours (`>= 1`) |
-| `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | Max directory entries scanned per automatic pass (resumes via cursor) |
+| `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | Max managed-file `stat()` checks per automatic pass (resumes via cursor) |
 | `IMGSKIM_CACHE_DIR` | User cache root | Custom parent directory for the private `imgskim-<UID>/` cache |
 
-Automatic cleanup scans at most `IMGSKIM_CACHE_SCAN_LIMIT` entries and removes up to 50 expired managed (`skim-` / `mcp-`) regular files per call, advancing a cursor so large directories always make progress. Multi-image MCP offload runs cleanup at most once per batch. Originals, unrelated files, symlinks, and subdirectories are never touched.
+Automatic cleanup caps each call at `IMGSKIM_CACHE_SCAN_LIMIT` managed-file `stat()` checks and up to 50 expired managed (`skim-` / `mcp-`) regular-file removals, advancing a cursor so large directories continuously make forward progress (resuming from the saved offset still enumerates prior entries via `os.scandir` without calling `stat()`). Multi-image MCP offload runs cleanup at most once per batch. Originals, unrelated files, symlinks, and subdirectories are never touched.
 
 ## Local Development, Linting & Pre-commit
 

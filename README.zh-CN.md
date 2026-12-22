@@ -152,10 +152,10 @@ imgskim --reset-stats
 | :--- | :--- | :--- |
 | `IMGSKIM_CACHE_CLEANUP` | `0` | 设为 `1` 启用自动清理 |
 | `IMGSKIM_CACHE_TTL_HOURS` | `24` | 保留小时数（正整数） |
-| `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | 单次自动清理最多扫描的目录项数（通过游标跨次续扫） |
+| `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | 单次自动清理对受管文件执行 `stat()` 检查的上限（通过游标跨次续扫） |
 | `IMGSKIM_CACHE_DIR` | 用户私有缓存根目录 | 自定义缓存父目录，实际目录为其下的 `imgskim-<UID>/` |
 
-自动清理每次最多扫描 `IMGSKIM_CACHE_SCAN_LIMIT` 个条目、删除最多 50 个过期的 `skim-` / `mcp-` 受管普通文件，并通过游标保证大目录下后续调用持续推进；MCP 多图落盘每批只清理一次。绝不触碰原图、无关文件、符号链接与子目录。
+自动清理每次最多对 `IMGSKIM_CACHE_SCAN_LIMIT` 个 `skim-` / `mcp-` 受管文件执行 `stat()` 检查、删除最多 50 个过期受管普通文件，并通过游标保证大目录下后续调用持续推进（按偏移续扫时仍会通过 `os.scandir` 跳过前缀目录项，但不对其调用 `stat()`）；MCP 多图落盘每批只清理一次。绝不触碰原图、无关文件、符号链接与子目录。
 
 ## 本地开发、代码检查与 Pre-commit
 

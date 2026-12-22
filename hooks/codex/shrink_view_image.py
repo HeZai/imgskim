@@ -52,6 +52,11 @@ def main():
     if not isinstance(payload, dict):
         return
 
+    # 顶层 tool_target_is_remote 为 true 时直接返回：远程目标也可以是普通相对或绝对路径。
+    if _is_truthy(payload.get("tool_target_is_remote")):
+        debug_log("codex_skip_remote_flag")
+        return
+
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return

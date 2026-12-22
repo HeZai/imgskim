@@ -15,6 +15,28 @@
       "expect_empty": true
     },
     {
+      "name": "remote_flag_relative_path_matching_local_file_ignored",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_target_is_remote": true,
+        "tool_input": {
+          "path": "{{LOCAL_PNG}}"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "remote_flag_absolute_path_matching_local_file_ignored",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_target_is_remote": true,
+        "tool_input": {
+          "path": "{{LOCAL_PNG_ABS}}"
+        }
+      },
+      "expect_empty": true
+    },
+    {
       "name": "review_only_ignored",
       "input": {
         "cwd": "{{CWD}}",

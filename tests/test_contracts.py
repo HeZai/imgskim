@@ -104,6 +104,7 @@ class ContractAndRegressionTests(unittest.TestCase):
         placeholders = {
             "{{CWD}}": str(self.cwd),
             "{{LOCAL_PNG}}": "screen.png",
+            "{{LOCAL_PNG_ABS}}": str(self.local_png),
             "{{PNG_B64}}": b64(self.png_bytes),
         }
         for fixture_path in sorted(FIXTURES.glob("*.json")):
@@ -166,6 +167,33 @@ class ContractAndRegressionTests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "", f"不应改写越界或远程目标：{target}")
 
         # 确认未生成任何缓存副本
+        self.assertFalse(self.cache_dir.exists())
+
+    def test_codex_tool_target_is_remote_skips_before_path_or_transcode(self):
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location("shrink_view_image", str(CODEX))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 本地恰好存在同名文件（相对路径与绝对路径），但 tool_target_is_remote=true 时不调用转码、不产生副本与输出
+        for path_arg in ("screen.png", str(self.local_png)):
+            payload = {
+                "cwd": str(self.cwd),
+                "tool_target_is_remote": True,
+                "tool_input": {"path": path_arg},
+            }
+            stdout_buf = io.StringIO()
+            with patch.object(mod, "run_imgskim") as mock_run:
+                with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                    with patch.object(sys, "stdout", stdout_buf):
+                        mod.main()
+                mock_run.assert_not_called()
+            self.assertEqual(stdout_buf.getvalue(), "")
+
+            proc = invoke_script(CODEX, payload=payload)
+            self.assertEqual(proc.stdout, "")
         self.assertFalse(self.cache_dir.exists())
 
     # --- Group 3: AGY shared rules, keyword boundary, preview != review ---
@@ -258,7 +286,13 @@ class ContractAndRegressionTests(unittest.TestCase):
     def test_bounded_cache_scan_makes_forward_progress(self):
         cache = imgskim_common.private_cache()
         old_time = time.time() - 48 * 3600
-        # 创建 6 个新鲜文件 + 4 个过期文件
+        # 混入无关文件、6 个新鲜受管文件与 4 个过期受管文件
+        unrelated_files = []
+        for i in range(4):
+            p = cache / f"note-{i}.txt"
+            p.write_bytes(b"unrelated")
+            os.utime(p, (old_time, old_time))
+            unrelated_files.append(p)
         fresh_files = []
         stale_files = []
         for i in range(6):
@@ -271,15 +305,50 @@ class ContractAndRegressionTests(unittest.TestCase):
             os.utime(p, (old_time, old_time))
             stale_files.append(p)
 
+        real_scandir = os.scandir
+        per_call_stats = []
+
+        class CountingEntry:
+            def __init__(self, inner, counter):
+                self._inner = inner
+                self._counter = counter
+                self.name = inner.name
+                self.path = inner.path
+
+            def stat(self, *, follow_symlinks=True):
+                self._counter["count"] += 1
+                self._counter["names"].append(self.name)
+                return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        class CountingScandir:
+            def __init__(self, path, counter):
+                self._cm = real_scandir(path)
+                self._counter = counter
+
+            def __enter__(self):
+                return (CountingEntry(e, self._counter) for e in self._cm.__enter__())
+
+            def __exit__(self, *exc):
+                return self._cm.__exit__(*exc)
+
         with patch.dict(
             os.environ, IMGSKIM_CACHE_CLEANUP="1", IMGSKIM_CACHE_TTL_HOURS="24", IMGSKIM_CACHE_SCAN_LIMIT="3"
         ):
             for _ in range(6):
-                imgskim_common.cleanup_cache(cache)
+                counter = {"count": 0, "names": []}
+                with patch.object(imgskim_common.os, "scandir", side_effect=lambda p, c=counter: CountingScandir(p, c)):
+                    imgskim_common.cleanup_cache(cache)
+                per_call_stats.append(counter)
+
+        # 每次调用的 stat() 次数严格受限于 IMGSKIM_CACHE_SCAN_LIMIT=3，且不会对无关文件执行 stat()
+        for counter in per_call_stats:
+            self.assertLessEqual(counter["count"], 3)
+            for name in counter["names"]:
+                self.assertFalse(name.startswith("note-"))
 
         for p in stale_files:
-            self.assertFalse(p.exists(), f"过期文件应在多轮有界扫描后被清理：{p.name}")
-        for p in fresh_files:
+            self.assertFalse(p.exists(), f"过期文件应在多轮有界 stat 扫描后被清理：{p.name}")
+        for p in fresh_files + unrelated_files:
             self.assertTrue(p.exists())
 
     def test_cache_status_explicit_clean_and_env_bypass(self):
@@ -453,3 +522,153 @@ class ContractAndRegressionTests(unittest.TestCase):
             res = imgskim_core.slim_image(str(heic))
         self.assertFalse(res["changed"])
         self.assertEqual(res["reason"], "unsupported_format")
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_output_dir_never_overwrites_or_deletes_originals_or_existing(self):
+        # 1. 同目录同后缀：先生成一张 2000px 宽的真实 .webp，再以原目录作为 --output-dir 压缩
+        src_png = self.cwd / "wide.png"
+        src_png.write_bytes(make_png(2000, 180))
+        same_dir = self.root / "same_dir"
+        same_dir.mkdir()
+        seed = json.loads(invoke_script(CLI, src_png, "--no-resize", "--output-dir", same_dir, "--json").stdout)
+        self.assertTrue(seed["changed"])
+        same_webp = Path(seed["path"])
+        orig_same_bytes = same_webp.read_bytes()
+
+        res_same = json.loads(
+            invoke_script(CLI, same_webp, "--min-bytes", "0", "--output-dir", same_dir, "--json").stdout
+        )
+        self.assertTrue(res_same["changed"])
+        self.assertNotEqual(Path(res_same["path"]), same_webp)
+        self.assertEqual(same_webp.read_bytes(), orig_same_bytes)
+
+        # 2. 不同目录同名：两个目录都有 dup.png，导出到同一 --output-dir 时互不覆盖
+        d1 = self.root / "dir1"
+        d2 = self.root / "dir2"
+        d1.mkdir()
+        d2.mkdir()
+        (d1 / "dup.png").write_bytes(make_png(1400, 140))
+        (d2 / "dup.png").write_bytes(make_png(1600, 200))
+        dup_out = self.root / "dup_out"
+        batch = json.loads(invoke_script(CLI, d1 / "dup.png", d2 / "dup.png", "--output-dir", dup_out, "--json").stdout)
+        self.assertEqual(batch["count"], 2)
+        p1 = Path(batch["results"][0]["path"])
+        p2 = Path(batch["results"][1]["path"])
+        self.assertTrue(batch["results"][0]["changed"] and batch["results"][1]["changed"])
+        self.assertNotEqual(p1, p2)
+        self.assertTrue(p1.is_file() and p2.is_file())
+        self.assertEqual(imgskim_core.read_dims_fast(p1), (1280, 128))
+        self.assertEqual(imgskim_core.read_dims_fast(p2), (1280, 160))
+
+        # 3. 预存目标文件：原有字节绝不被覆盖
+        pre_out = self.root / "pre_out"
+        pre_out.mkdir()
+        pre_target = pre_out / "screen.webp"
+        pre_bytes = b"preexisting-user-bytes-must-not-change"
+        pre_target.write_bytes(pre_bytes)
+        res_pre = json.loads(invoke_script(CLI, self.local_png, "--output-dir", pre_out, "--json").stdout)
+        self.assertTrue(res_pre["changed"])
+        self.assertNotEqual(Path(res_pre["path"]), pre_target)
+        self.assertEqual(pre_target.read_bytes(), pre_bytes)
+
+        # 4. no_gain 场景（同目录同后缀原图 + 预存目标）：绝不删除或覆盖原文件/已有文件
+        small_src = self.cwd / "small.png"
+        small_src.write_bytes(make_png(200, 120))
+        no_gain_dir = self.root / "no_gain_dir"
+        small_webp_res = json.loads(
+            invoke_script(CLI, small_src, "--no-resize", "--output-dir", no_gain_dir, "--json").stdout
+        )
+        self.assertTrue(small_webp_res["changed"])
+        small_webp = Path(small_webp_res["path"])
+        small_webp_bytes = small_webp.read_bytes()
+
+        res_ng_same = json.loads(
+            invoke_script(
+                CLI, small_webp, "--no-resize", "--min-bytes", "0", "--output-dir", no_gain_dir, "--json"
+            ).stdout
+        )
+        self.assertFalse(res_ng_same["changed"])
+        self.assertEqual(res_ng_same["reason"], "no_gain")
+        self.assertTrue(small_webp.is_file())
+        self.assertEqual(small_webp.read_bytes(), small_webp_bytes)
+
+        ng_pre_dir = self.root / "ng_pre_dir"
+        ng_pre_dir.mkdir()
+        ng_pre_target = ng_pre_dir / small_webp.name
+        ng_pre_bytes = b"preexisting-no-gain-target"
+        ng_pre_target.write_bytes(ng_pre_bytes)
+        res_ng_pre = json.loads(
+            invoke_script(
+                CLI, small_webp, "--no-resize", "--min-bytes", "0", "--output-dir", ng_pre_dir, "--json"
+            ).stdout
+        )
+        self.assertFalse(res_ng_pre["changed"])
+        self.assertEqual(res_ng_pre["reason"], "no_gain")
+        self.assertTrue(ng_pre_target.is_file())
+        self.assertEqual(ng_pre_target.read_bytes(), ng_pre_bytes)
+
+        # 5. 软链接输出目录仍被拒绝
+        link_out = self.root / "link_out"
+        link_out.symlink_to(pre_out, target_is_directory=True)
+        res_link = json.loads(invoke_script(CLI, self.local_png, "--output-dir", link_out, "--json").stdout)
+        self.assertFalse(res_link["changed"])
+        self.assertEqual(res_link["reason"], "unsafe_output")
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_inline_stats_persist_for_read_and_concurrent_mcp_and_off_by_default(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        raw = make_png(1500, 160)
+        read_payload = {
+            "cwd": str(self.cwd),
+            "tool_input": {"file_path": "screen.png"},
+            "tool_response": {
+                "type": "image",
+                "file": {
+                    "type": "image/png",
+                    "base64": b64(raw),
+                    "originalSize": len(raw),
+                    "dimensions": {"originalWidth": 1500, "originalHeight": 160},
+                },
+            },
+        }
+        mcp_blocks = [
+            {"type": "image", "data": b64(make_png(1400 + i * 20, 160)), "mimeType": "image/png"} for i in range(5)
+        ]
+        mcp_payload = {"tool_name": "mcp__browser__batch", "tool_response": {"content": mcp_blocks}}
+
+        # 1. 默认关闭：Read 与 MCP 结束后均不产生统计文件
+        read_out_off = json.loads(invoke_script(READ, payload=read_payload).stdout)
+        self.assertEqual(read_out_off["hookSpecificOutput"]["updatedToolOutput"]["file"]["type"], "image/webp")
+        mcp_out_off = json.loads(invoke_script(MCP, payload=mcp_payload, IMGSKIM_MCP_MIN_B64="0").stdout)
+        self.assertEqual(len(mcp_out_off["hookSpecificOutput"]["updatedToolOutput"]["content"]), 5)
+        stats_off = json.loads(invoke_script(CLI, "--stats", "--json").stdout)
+        self.assertFalse(stats_off["enabled"])
+        self.assertEqual(stats_off["total_runs"], 0)
+        self.assertEqual(stats_off["changed_runs"], 0)
+        self.assertFalse((imgskim_common.stats_dir_path() / "stats.json").exists())
+
+        # 2. 启用 IMGSKIM_STATS=1：Read 结束后 --stats 可见
+        invoke_script(READ, payload=read_payload, IMGSKIM_STATS="1")
+        stats_after_read = json.loads(invoke_script(CLI, "--stats", "--json", IMGSKIM_STATS="1").stdout)
+        self.assertTrue(stats_after_read["enabled"])
+        self.assertEqual(stats_after_read["changed_runs"], 1)
+        self.assertGreater(stats_after_read["saved_bytes"], 0)
+
+        # 3. 启用 IMGSKIM_STATS=1：多图并发 MCP 结束后 --stats 完整累计不丢计数
+        invoke_script(MCP, payload=mcp_payload, IMGSKIM_MCP_MIN_B64="0", IMGSKIM_MCP_CONCURRENCY="4", IMGSKIM_STATS="1")
+        stats_after_mcp = json.loads(invoke_script(CLI, "--stats", "--json", IMGSKIM_STATS="1").stdout)
+        self.assertEqual(stats_after_mcp["changed_runs"], 6)
+        self.assertGreater(stats_after_mcp["saved_bytes"], stats_after_read["saved_bytes"])
+
+        # 4. 多线程高并发直接写入 record_stats 不丢计数
+        with patch.dict(os.environ, IMGSKIM_STATS="1"):
+
+            def _bump(_):
+                imgskim_common.record_stats({"changed": True, "orig_bytes": 1000, "new_bytes": 400, "encoder": "cwebp"})
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_bump, range(40)))
+            stats_final = imgskim_common.read_stats()
+            self.assertEqual(stats_final["changed_runs"], 46)
+            self.assertEqual(stats_final["total_runs"], 46)

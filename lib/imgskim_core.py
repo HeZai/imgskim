@@ -302,27 +302,59 @@ def _select_encoder(ext, img_format):
     return None, "no_encoder"
 
 
-def _resolve_output_target(output_dir, in_path, real_in, out_ext):
-    """为 --output-dir 生成安全的目标输出路径，确保不覆盖原图且不跟随目录软链接。"""
+def _prepare_output_dir(output_dir):
+    """校验并创建 --output-dir，拒绝软链接目录或非目录路径。"""
     out_dir = Path(output_dir).expanduser().absolute()
     if out_dir.is_symlink():
         raise PermissionError(f"输出目录不能为软链接：{out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     if out_dir.is_symlink() or not out_dir.is_dir():
         raise PermissionError(f"无效的输出目录：{out_dir}")
-    stem = Path(in_path).stem
-    candidate = out_dir / f"{stem}{out_ext}"
-    if candidate.is_symlink():
-        raise PermissionError(f"输出目标不能为软链接：{candidate}")
-    if candidate.exists():
+    return out_dir
+
+
+def _atomic_publish_file(src_path, dst_path):
+    """以无覆盖、不跟随软链接的原子方式发布文件；若目标已存在则抛出 FileExistsError。"""
+    try:
+        os.link(src_path, dst_path)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dst_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out_f, open(src_path, "rb") as in_f:
+            shutil.copyfileobj(in_f, out_f)
+    except OSError:
         try:
-            if os.path.samefile(candidate, real_in):
-                raise PermissionError("拒绝覆盖原始图片文件")
+            os.unlink(dst_path)
         except OSError:
             pass
-    elif os.path.realpath(candidate) == real_in:
-        raise PermissionError("拒绝覆盖原始图片文件")
-    return candidate
+        raise
+
+
+def _publish_to_output_dir(src_path, out_dir, in_path, out_ext, digest):
+    """将编码结果安全发布到 --output-dir，绝不覆盖原图或任何已有文件。"""
+    stem = Path(in_path).stem
+    candidates = [out_dir / f"{stem}{out_ext}", out_dir / f"{stem}-{digest[:8]}{out_ext}"]
+    for candidate in candidates:
+        try:
+            _atomic_publish_file(src_path, candidate)
+            return candidate
+        except FileExistsError:
+            continue
+    for idx in range(1, 1000):
+        candidate = out_dir / f"{stem}-{digest[:8]}-{idx}{out_ext}"
+        try:
+            _atomic_publish_file(src_path, candidate)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"无法在输出目录中找到未占用的目标文件名：{out_dir}")
 
 
 def slim_image(
@@ -421,22 +453,29 @@ def slim_image(
     digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
     try:
-        cache = private_cache(cache_dir=cache_dir)
-        if not skip_cleanup:
-            cleanup_cache(cache, st)
         if output_dir is not None:
-            out_path = _resolve_output_target(output_dir, in_path, real_in, out_ext)
+            out_dir = _prepare_output_dir(output_dir)
+            out_path = None
+            work_parent = out_dir
             use_cache_hit = False
         else:
+            cache = private_cache(cache_dir=cache_dir)
+            if not skip_cleanup:
+                cleanup_cache(cache, st)
             out_path = cache / f"skim-{digest}{out_ext}"
             if out_path.is_symlink():
                 return unchanged("unsafe_cache")
+            work_parent = cache
             use_cache_hit = out_path.is_file()
 
         if use_cache_hit:
             dims = read_dims_fast(out_path)
+            new_bytes = out_path.stat().st_size
+            if not all(dims) or (not no_resize and max(dims) > max_edge):
+                return unchanged("encode_failed")
+            if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
+                return unchanged("no_gain")
         else:
-            work_parent = out_path.parent if output_dir is not None else cache
             with tempfile.TemporaryDirectory(dir=work_parent) as work:
                 source = real_in
                 if encoder[0] == "cwebp" and ext not in CWEBP_DIRECT_EXTS:
@@ -451,28 +490,23 @@ def slim_image(
                     size = dims
                     if not no_resize and max(size) > max_edge:
                         dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
-                if not no_resize and max(dims) > max_edge:
+                if not all(dims) or (not no_resize and max(dims) > max_edge):
                     return unchanged("encode_failed")
+                new_bytes = target.stat().st_size
+                # 先在临时目录判断压缩收益，未缩放且收益不足 5% 时直接放弃，绝不写入或删除目标目录文件。
+                if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
+                    return unchanged("no_gain")
                 target.chmod(0o600)
-                os.replace(target, out_path)
-        new_bytes = out_path.stat().st_size
+                if output_dir is not None:
+                    out_path = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
+                else:
+                    os.replace(target, out_path)
     except PermissionError:
-        return unchanged("unsafe_cache")
+        return unchanged("unsafe_output" if output_dir is not None else "unsafe_cache")
     except subprocess.TimeoutExpired:
         return unchanged("timeout")
     except (OSError, ValueError, subprocess.SubprocessError):
         return unchanged("encode_failed")
-
-    if not all(dims) or (not no_resize and max(dims) > max_edge):
-        return unchanged("encode_failed")
-    # 未缩放且压缩收益不足 5% 时保留原图。
-    if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
-        if output_dir is not None:
-            try:
-                out_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return unchanged("no_gain")
 
     res = {
         "changed": True,
@@ -486,7 +520,7 @@ def slim_image(
         "tier": tier,
     }
     debug_log("slim_changed", path=in_path, encoder=encoder[0], orig_bytes=st.st_size, new_bytes=new_bytes)
-    record_stats(res, cache=cache)
+    record_stats(res)
     return res
 
 

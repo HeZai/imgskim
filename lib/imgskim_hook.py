@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, image_limits
+from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, image_limits, stats_dir_path
 from imgskim_core import slim_image
 
 # 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
@@ -30,6 +30,8 @@ def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECO
     """通过外部 CLI 子进程执行压缩，保留 IMGSKIM_BIN 覆盖与超时隔离。"""
     env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))))
     if cache_root:
+        # 将持久化统计目录与单次转码临时缓存目录分离，避免统计随临时目录被清除。
+        env.setdefault("IMGSKIM_STATS_DIR", str(stats_dir_path()))
         env["IMGSKIM_CACHE_DIR"] = cache_root
     try:
         output = subprocess.check_output(

@@ -8,8 +8,14 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 MIME_BY_EXT = {
     ".png": "image/png",
@@ -46,6 +52,8 @@ LEGACY_ENV_MAP = {
 _MANAGED_CACHE_RE = re.compile(r"skim-[0-9a-f]{16}\.(webp|jpg)|mcp-[0-9a-f]{32}\.[a-z]+")
 _CLEANUP_CURSOR_NAME = ".cleanup-cursor"
 _STATS_FILENAME = "stats.json"
+_STATS_LOCK_NAME = ".stats.lock"
+_STATS_LOCK = threading.Lock()
 
 
 def is_truthy_env(name):
@@ -273,7 +281,11 @@ def _write_cleanup_cursor(cache, offset):
 
 
 def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_DEFAULT):
-    """按需清理过期缓存文件：限制每次扫描量，并通过游标保证跨次调用持续推进。"""
+    """按需清理过期缓存文件：限制单次 stat() 预算与删除上限，并通过游标保证跨次持续推进。
+
+    注意：由于 os.scandir 无法按偏移量随机 seek，跳过 offset 项时仍需枚举前缀目录项（不调用 stat）；
+    IMGSKIM_CACHE_SCAN_LIMIT / max_scan 限制的是单次对受管文件执行 stat() 检查的数量，而非目录枚举总项数。
+    """
     if not is_truthy_env("IMGSKIM_CACHE_CLEANUP"):
         return 0
     try:
@@ -284,14 +296,14 @@ def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_
     except (ValueError, OverflowError):
         return 0
 
-    scan_limit = (
+    stat_limit = (
         max_scan
         if max_scan is not None
         else env_int("IMGSKIM_CACHE_SCAN_LIMIT", SCAN_LIMIT_DEFAULT, min_value=1, max_value=100000)
     )
     offset = _read_cleanup_cursor(cache)
     removed = 0
-    scanned = 0
+    stat_calls = 0
     seen = 0
     reached_end = True
 
@@ -302,23 +314,24 @@ def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_
                     seen += 1
                     continue
                 seen += 1
-                scanned += 1
-                if _is_managed_cache_name(entry.name):
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
-                            if source is None or not os.path.samestat(st, source):
-                                os.unlink(entry.path)
-                                removed += 1
-                    except OSError:
-                        pass
-                if removed >= max_remove or scanned >= scan_limit:
+                if not _is_managed_cache_name(entry.name):
+                    continue
+                stat_calls += 1
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                        if source is None or not os.path.samestat(st, source):
+                            os.unlink(entry.path)
+                            removed += 1
+                except OSError:
+                    pass
+                if removed >= max_remove or stat_calls >= stat_limit:
                     reached_end = False
                     break
     except OSError:
         return removed
 
-    # 若游标已超出当前目录项数或本次遍历到末尾，则重置为 0；否则记录下次续扫偏移。
+    # 若游标已超出当前目录项数或本次遍历到末尾，则重置为 0；否则记录下次续扫偏移以保证持续推进。
     next_offset = 0 if reached_end else max(0, seen - removed)
     if next_offset != offset:
         _write_cleanup_cursor(cache, next_offset)
@@ -353,7 +366,7 @@ def cache_status(cache=None):
         info["exists"] = True
         with os.scandir(target) as entries:
             for entry in entries:
-                if entry.name in (_CLEANUP_CURSOR_NAME, _STATS_FILENAME):
+                if entry.name in (_CLEANUP_CURSOR_NAME, _STATS_FILENAME, _STATS_LOCK_NAME):
                     continue
                 try:
                     est = entry.stat(follow_symlinks=False)
@@ -434,10 +447,33 @@ def _empty_stats():
     }
 
 
+def stats_dir_path():
+    """返回本地聚合统计目录路径（独立于单次转码临时目录）。"""
+    configured = os.environ.get("IMGSKIM_STATS_DIR")
+    if configured:
+        return Path(configured).expanduser().absolute()
+    return cache_dir_path()
+
+
+def private_stats_dir():
+    """创建并校验用于持久化聚合统计的私有目录。"""
+    configured = os.environ.get("IMGSKIM_STATS_DIR")
+    if not configured:
+        return private_cache()
+    target = Path(configured).expanduser().absolute()
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = target.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"不安全的统计目录：{target}")
+    if _is_posix() and (st.st_uid != os.getuid() or (st.st_mode & 0o077)):
+        raise PermissionError(f"不安全的统计目录：{target}")
+    return target
+
+
 def read_stats(cache=None):
     """读取本地聚合节省统计（不含路径或图片内容）。"""
     data = _empty_stats()
-    target = (Path(cache) if cache is not None else cache_dir_path()) / _STATS_FILENAME
+    target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
         st = target.lstat()
         if not stat.S_ISREG(st.st_mode):
@@ -457,44 +493,66 @@ def read_stats(cache=None):
     return data
 
 
+def _update_stats_unlocked(target_dir, result):
+    stats_path = target_dir / _STATS_FILENAME
+    if stats_path.is_symlink():
+        return
+    data = read_stats(target_dir)
+    data["total_runs"] += 1
+    orig_b = result.get("orig_bytes")
+    new_b = result.get("new_bytes")
+    if result.get("changed") and isinstance(orig_b, int) and isinstance(new_b, int):
+        data["changed_runs"] += 1
+        data["orig_bytes"] += max(0, orig_b)
+        data["new_bytes"] += max(0, new_b)
+        data["saved_bytes"] += max(0, orig_b - new_b)
+        enc = result.get("encoder")
+        if isinstance(enc, str) and enc:
+            data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
+    payload = {k: v for k, v in data.items() if k != "enabled"}
+    tmp = target_dir / f"{_STATS_FILENAME}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, stats_path)
+
+
 def record_stats(result, cache=None):
-    """在启用 IMGSKIM_STATS 时记录聚合体积节省统计（无路径、无图像、无外传）。"""
+    """在启用 IMGSKIM_STATS 时并发安全地记录聚合体积节省统计（无路径、无图像、无外传）。"""
     if not stats_enabled() or not isinstance(result, dict):
         return
     try:
-        target_dir = Path(cache) if cache is not None else private_cache()
-        stats_path = target_dir / _STATS_FILENAME
-        if stats_path.is_symlink():
+        target_dir = Path(cache) if cache is not None else private_stats_dir()
+        lock_path = target_dir / _STATS_LOCK_NAME
+        if lock_path.is_symlink():
             return
-        data = read_stats(target_dir)
-        data["total_runs"] += 1
-        orig_b = result.get("orig_bytes")
-        new_b = result.get("new_bytes")
-        if result.get("changed") and isinstance(orig_b, int) and isinstance(new_b, int):
-            data["changed_runs"] += 1
-            data["orig_bytes"] += max(0, orig_b)
-            data["new_bytes"] += max(0, new_b)
-            data["saved_bytes"] += max(0, orig_b - new_b)
-            enc = result.get("encoder")
-            if isinstance(enc, str) and enc:
-                data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
-        payload = {k: v for k, v in data.items() if k != "enabled"}
-        tmp = target_dir / f"{_STATS_FILENAME}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise
-        os.replace(tmp, stats_path)
+        with _STATS_LOCK:
+            if fcntl is not None:
+                flags = os.O_RDWR | os.O_CREAT
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                lock_fd = os.open(lock_path, flags, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    try:
+                        _update_stats_unlocked(target_dir, result)
+                    finally:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+            else:
+                _update_stats_unlocked(target_dir, result)
     except OSError:
         pass
 
 
 def reset_stats(cache=None):
     """重置本地聚合统计文件。"""
-    target = (Path(cache) if cache is not None else cache_dir_path()) / _STATS_FILENAME
+    target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
         if target.is_file() and not target.is_symlink():
             target.unlink()
