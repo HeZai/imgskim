@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,15 +19,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
-          - os: ubuntu-latest
-            python-version: "3.12"
-          - os: macos-latest
-            python-version: "3.9"
-          - os: macos-latest
-            python-version: "3.12"
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[
+            {"os": "ubuntu-24.04", "python-version": "3.9"},
+            {"os": "ubuntu-latest", "python-version": "3.12"}
+          ]' || '[
+            {"os": "ubuntu-24.04", "python-version": "3.9"},
+            {"os": "ubuntu-latest", "python-version": "3.12"},
+            {"os": "macos-latest", "python-version": "3.9"},
+            {"os": "macos-latest", "python-version": "3.12"}
+          ]') }}
 
     steps:
       - name: Checkout repository
@@ -45,19 +51,6 @@ jobs:
         run: |
           brew install webp
           cwebp -version
-
-      - name: Validate JSON files
-        run: |
-          python -c "
-          import json, pathlib, sys
-          files = list(pathlib.Path('examples').glob('*.json')) + list(pathlib.Path('tests').rglob('*.json'))
-          for path in sorted(files):
-              json.loads(path.read_text(encoding='utf-8'))
-              print(f'OK: {path}')
-          "
-
-      - name: Validate install.sh syntax
-        run: bash -n scripts/install.sh
 
       - name: Run unit and contract tests
         run: python -m unittest discover -s tests -v
@@ -82,3 +75,18 @@ jobs:
 
       - name: Run Ruff format check (including bin/imgskim)
         run: ruff format --check . bin/imgskim
+
+      - name: Validate JSON files
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          for directory in ("examples", "tests"):
+              for path in sorted(Path(directory).rglob("*.json")):
+                  json.loads(path.read_text(encoding="utf-8"))
+                  print(f"OK: {path}")
+          PY
+
+      - name: Validate install.sh syntax
+        run: bash -n scripts/install.sh
