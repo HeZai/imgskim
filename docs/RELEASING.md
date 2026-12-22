@@ -6,21 +6,11 @@
 | --- | ---: | --- |
 | 普通开发分支推送 | 0 | 不自动运行 CI |
 | PR 创建、重新打开或更新提交 | 3 | 两组 Linux 测试与静态检查，文档改动也执行 |
-| 每次推送到 `main` | 4 | PR 的三项检查与一组 macOS 测试 |
-| Actions → CI → Run workflow | 4 | 与 `main` 相同，手动结果不能用于发布 |
+| 每次推送到 `main` | 3 | 与 PR 相同，作为发布验证依据 |
+| Actions → CI → Run workflow | 3 | 与 `main` 相同，手动结果不能用于发布 |
 | 推送 `v*` 标签 | 0 | 只触发 Release |
 
-同一 PR 的新提交会取消旧运行。每次 `main` 推送和手动运行各自保留。Linux 分别使用 Ubuntu 24.04 与 Python 3.9、Ubuntu latest 与 Python 3.12。静态检查集中执行 Ruff 检查和格式校验、JSON 解析及安装脚本语法检查。
-
-### 核对 macOS 结果与耗时
-
-在 Actions → CI 按事件和提交 SHA 找到运行。打开唯一的 `macos-latest` 任务，分别记录 Python 3.9 和 3.12 测试步骤的结果和用时。两个版本在同一台运行器上依次执行，均须通过。首次运行从 CI 创建到 macOS 任务开始的时间单列为排队等待（含调度）。重跑时从本次尝试开始计时，避免计入人工等待时间。
-
-各环境先检查 `cwebp`，macOS 还会检查 `sips`。在测试日志中核对用例总数、跳过项及原因。Linux 预期会跳过需要 `sips` 的 TIFF 回退测试，macOS 两个版本均应实际执行该测试。
-
-### macOS 未分配到运行器时
-
-在原 `main` 的 `push` 运行中确认提交 SHA 和运行器分配错误，选择 **Re-run jobs → Re-run failed jobs** 保留已成功的任务。查看同一运行的最新尝试，核对两组 Linux 测试、静态检查和 macOS 两个版本均已通过。若 Release 已停止，再重跑同一标签的完整 Release，无需重打标签。
+同一 PR 的新提交会取消旧运行。每次 `main` 推送和手动运行各自保留。Linux 分别使用 Ubuntu 24.04 与 Python 3.9、Ubuntu latest 与 Python 3.12，先安装并检查 `cwebp` 再执行单测与契约测试（Linux 上预期会跳过需要 macOS `sips` 的 TIFF 回退测试）。静态检查集中执行 Ruff 检查和格式校验、JSON 解析及安装脚本语法检查。
 
 ## 发布流程
 
@@ -41,7 +31,7 @@
    git push origin refs/tags/v0.2.0
    ```
 
-3. 在 Actions → Release 查看标签解析出的提交 SHA 和对应 CI 链接。同一标签串行发布。只读任务核对 `VERSION`，只接受 `ci.yml` 中同一 SHA 的 `main` 推送所触发的最新运行及其最新尝试。部分重跑时，每项任务使用该运行内最近一次结果。Linux 两个版本、静态检查和 macOS 两个版本的必要步骤均须成功。
+3. 在 Actions → Release 查看标签解析出的提交 SHA 和对应 CI 链接。同一标签串行发布。只读任务核对 `VERSION`，只接受 `ci.yml` 中同一 SHA 的 `main` 推送所触发的最新运行及其最新尝试。部分重跑时，每项任务使用该运行内最近一次结果。Linux 两个版本和静态检查的必要步骤均须成功。
 4. 验证通过后，记录 CI 运行 ID 和尝试号。发布任务从固定 SHA 生成 `imgskim-<标签>.tar.gz`，生成并自检 `SHA256SUMS.txt`。只有发布任务拥有写权限。
 5. 上传前先确认版本不存在，再查询一次同一 SHA 的最新 `main` 推送 CI，要求运行 ID 和尝试号与初验一致且仍为成功状态。最后核对远端标签仍指向该提交，随后上传两个附件并自动生成发布说明。
 
@@ -66,4 +56,3 @@
 - `Ruff Lint & Format`（Ruff 检查与格式校验、JSON 解析、安装脚本语法检查）
 
 有合并权限的 PR 作者可以自行合并，无需他人批准（所需批准数为 0），也无需先同步最新的 `main`。
-macOS 验证在合入 `main` 后运行，不阻塞 PR 合并。

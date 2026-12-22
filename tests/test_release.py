@@ -47,20 +47,19 @@ def job(name, *steps, attempt=1):
 ENCODERS = "Install and check encoders"
 PY39 = ("Set up Python 3.9", "Run unit and contract tests (Python 3.9)")
 PY312 = ("Set up Python 3.12", "Run unit and contract tests (Python 3.12)")
-CORE = [
-    job("Test (ubuntu-24.04, Python 3.9)", ENCODERS, *PY39),
-    job("Test (ubuntu-latest, Python 3.12)", ENCODERS, *PY312),
-    job(
-        "Ruff Lint & Format",
-        "Set up Python 3.12",
-        "Install Ruff",
-        "Run Ruff check (including bin/imgskim)",
-        "Run Ruff format check (including bin/imgskim)",
-        "Validate JSON files",
-        "Validate install.sh syntax",
-    ),
-]
-MAC = job("Test (macos-latest, Python 3.9 & 3.12)", ENCODERS, *PY39, *PY312, "Verify both macOS test results")
+PY39_JOB = job("Test (ubuntu-24.04, Python 3.9)", ENCODERS, *PY39)
+PY312_JOB = job("Test (ubuntu-latest, Python 3.12)", ENCODERS, *PY312)
+LINT_JOB = job(
+    "Ruff Lint & Format",
+    "Set up Python 3.12",
+    "Install Ruff",
+    "Run Ruff check (including bin/imgskim)",
+    "Run Ruff format check (including bin/imgskim)",
+    "Validate JSON files",
+    "Validate install.sh syntax",
+)
+CORE = [PY39_JOB, PY312_JOB, LINT_JOB]
+OTHER = [PY39_JOB, LINT_JOB]
 
 
 def run_ci_check(*args, output=""):
@@ -88,7 +87,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_verify_exports_the_successful_main_ci_attempt(self):
         success = pages("workflow_runs", [dict(RUN, run_attempt=2)])
-        responses = [success, pages("jobs", [*CORE, dict(MAC, run_attempt=2)]), success]
+        responses = [success, pages("jobs", [*OTHER, dict(PY312_JOB, run_attempt=2)]), success]
         with tempfile.TemporaryDirectory() as temp, patch("subprocess.check_output", side_effect=responses):
             output = Path(temp) / "outputs"
             output.touch()
@@ -155,7 +154,7 @@ class ReleaseTests(unittest.TestCase):
 
         def respond(command, **kwargs):
             if "/jobs?" in command[-1]:
-                return pages("jobs", [*CORE, MAC])
+                return pages("jobs", CORE)
             if self.elapsed < 105:
                 return pages("workflow_runs", [])
             return pages("workflow_runs", [queued if self.elapsed < 105 + 2085 else RUN])
@@ -174,27 +173,27 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "缺少"):
                 wait_for_ci(SHA)
 
-    def test_rerun_must_not_reuse_older_macos_steps(self):
+    def test_rerun_must_not_reuse_older_job_steps(self):
         current = dict(RUN, run_attempt=2)
-        repeated = dict(MAC, run_attempt=2)
+        repeated = dict(PY312_JOB, run_attempt=2)
         repeated["steps"] = [
-            dict(step, conclusion="skipped") if step["name"] == PY312[1] else step for step in MAC["steps"]
+            dict(step, conclusion="skipped") if step["name"] == PY312[1] else step for step in PY312_JOB["steps"]
         ]
-        responses = [pages("workflow_runs", [current]), pages("jobs", [*CORE, repeated, MAC])]
+        responses = [pages("workflow_runs", [current]), pages("jobs", [*OTHER, repeated, PY312_JOB])]
         with patch("subprocess.check_output", side_effect=responses):
             with self.assertRaisesRegex(RuntimeError, "Python 3.12"):
                 wait_for_ci(SHA)
 
     def test_no_success_without_an_unambiguous_current_attempt(self):
         current = dict(RUN, run_attempt=2)
-        repeated = dict(MAC, run_attempt=2)
+        repeated = dict(PY312_JOB, run_attempt=2)
         for reruns in (
             [],
             [repeated, repeated],
             [dict(repeated, head_sha="0" * 40)],
             [dict(repeated, conclusion="cancelled")],
         ):
-            responses = [pages("workflow_runs", [current]), pages("jobs", [*CORE, MAC, *reruns])]
+            responses = [pages("workflow_runs", [current]), pages("jobs", [*OTHER, PY312_JOB, *reruns])]
             with self.subTest(reruns=len(reruns)), patch("subprocess.check_output", side_effect=responses):
                 with self.assertRaises(RuntimeError):
                     wait_for_ci(SHA)
@@ -202,20 +201,20 @@ class ReleaseTests(unittest.TestCase):
     def test_late_rerun_failure_supersedes_success(self):
         first = pages("workflow_runs", [RUN])
         failed = dict(RUN, run_attempt=2, conclusion="cancelled")
-        responses = [first, pages("jobs", [*CORE, MAC]), pages("workflow_runs", [failed])]
+        responses = [first, pages("jobs", CORE), pages("workflow_runs", [failed])]
         with patch("subprocess.check_output", side_effect=responses):
             with self.assertRaisesRegex(RuntimeError, "cancelled"):
                 wait_for_ci(SHA)
 
-    def test_early_tag_then_successful_macos_retry_reuses_core_checks(self):
+    def test_early_tag_then_successful_retry_reuses_passed_jobs(self):
         pending = dict(RUN, run_attempt=2, status="in_progress", conclusion=None)
         success = pages("workflow_runs", [dict(RUN, run_attempt=2)])
-        cancelled = dict(MAC, conclusion="cancelled", steps=[])
+        cancelled = dict(PY312_JOB, conclusion="cancelled", steps=[])
         responses = [
             pages("workflow_runs", []),
             pages("workflow_runs", [pending]),
             success,
-            pages("jobs", [*CORE, cancelled, dict(MAC, run_attempt=2)]),
+            pages("jobs", [*OTHER, cancelled, dict(PY312_JOB, run_attempt=2)]),
             success,
         ]
         with patch("subprocess.check_output", side_effect=responses):
@@ -224,7 +223,7 @@ class ReleaseTests(unittest.TestCase):
     def test_latest_attempt_cannot_go_backwards(self):
         current = dict(RUN, run_attempt=2, status="queued", conclusion=None)
         older = pages("workflow_runs", [RUN])
-        responses = [pages("workflow_runs", [current]), older, pages("jobs", [*CORE, MAC]), older]
+        responses = [pages("workflow_runs", [current]), older, pages("jobs", CORE), older]
         with patch("subprocess.check_output", side_effect=responses):
             with self.assertRaisesRegex(RuntimeError, "回退"):
                 wait_for_ci(SHA)

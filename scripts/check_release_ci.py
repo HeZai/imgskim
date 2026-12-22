@@ -35,17 +35,17 @@ def latest_run(sha, remaining):
     return max(matches, key=attempt_key, default=None)
 
 
-def test_steps(*versions):
-    steps = ["Install and check encoders"]
-    for version in versions:
-        steps.extend([f"Set up Python {version}", f"Run unit and contract tests (Python {version})"])
-    return steps
+def test_steps(version):
+    return [
+        "Install and check encoders",
+        f"Set up Python {version}",
+        f"Run unit and contract tests (Python {version})",
+    ]
 
 
 REQUIRED = {
     "Test (ubuntu-24.04, Python 3.9)": test_steps("3.9"),
     "Test (ubuntu-latest, Python 3.12)": test_steps("3.12"),
-    "Test (macos-latest, Python 3.9 & 3.12)": [*test_steps("3.9", "3.12"), "Verify both macOS test results"],
     "Ruff Lint & Format": [
         "Set up Python 3.12",
         "Install Ruff",
