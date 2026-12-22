@@ -114,6 +114,25 @@ imgskim --reset-stats --dry-run  # 只检查是否有可重置的统计文件
 imgskim --reset-stats
 ```
 
+### 何时保留原图
+
+CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5%** 的副本。缩放和命中缓存时也按同一标准判断。原图为 1000 字节时，950 字节的副本可用，951 字节的副本会被拒绝。
+
+候选均未达标时，CLI 返回原路径、原始尺寸和字节数，JSON 中为 `changed=false`、`reason=no_gain`。即使指定 `--output-dir` 也不会输出副本，此时原图长边可能超过目标值。Hook 保留原路径或内联图片，MCP 的 `offload` 模式仍会保存原图。
+
+### PNG 自适应 WebP 无损回退
+
+首次编码沿用普通档（1280px、q78）或细节档（2048px、q85），也会采用用户指定的尺寸和质量。只有 PNG 首次节省不足 5% 且可用 `cwebp` 时，才从原始 PNG 以 `-z 7` 重试一次。两次编码共用超时预算和缩放策略。无损编码保留的是**缩放后的像素**。使用 `--no-resize` 或 MCP computer-use 时，两次都保持原始尺寸和坐标。重试失败、超时或仍未达标时保留原图。
+
+以下为[仓库合成样本](tests/png_samples.py)在 macOS 和 `cwebp 1.6.0` 下的实测结果，均从 2560×1440 缩至 2048×1152。耗时取七次未命中缓存的编码中位数，排除生成样本的时间。
+
+| 样本 | 原始 PNG | 首次编码（q85） | 最终 WebP | 首次 / 总耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| 九宫格图表 | 134.8 KiB | 202.5 KiB | 93.8 KiB（−30.5%） | 104 / 221 ms |
+| 代码截图 | 152.7 KiB | 112.0 KiB | 112.0 KiB（−26.6%） | 90 / 90 ms |
+
+[工单 #3](https://github.com/HeZai/imgskim/issues/3) 使用的另一张图表为 143.9 → 203.9 → 98.5 KiB，两次编码合计约 225 ms。具体结果随图片、编码器版本和机器而异。
+
 ## 配置与旁路
 
 - **单文件跳过压缩**：文件名（含软链接目标）包含 `.orig.`（如 `frame.orig.png`）即可原图直出。
@@ -147,6 +166,8 @@ imgskim --reset-stats
 | `AGENT_FULLPAGE_ACTION` | `IMGSKIM_FULLPAGE_ACTION` |
 
 ## 缓存清理
+
+CLI 和 Codex 会复用未变动文件的合格副本。默认情况下，Claude Code 的 `Read` 和 MCP `shrink` 按已授权响应的图片内容和编码参数复用合格副本。内联原图只写入临时目录，私有缓存中的副本可跨会话保留至清理时。显式指定 `IMGSKIM_BIN` 时内联缓存仅本次有效，MCP `offload` 仅保留最终落盘文件。
 
 **自动清理默认关闭。** 默认情况下，缓存保存在当前用户的私有缓存根目录（优先 `XDG_CACHE_HOME`、`~/Library/Caches` 或 `~/.cache`，不可用时回退系统临时目录）下的 `imgskim-<UID>/`，目录权限 `0700`、文件权限 `0600`（非 POSIX 环境自动安全降级）。可通过 `IMGSKIM_CACHE_DIR` 指定自定义父目录。
 

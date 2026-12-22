@@ -11,7 +11,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from imgskim_common import EXT_BY_MIME, MIN_BYTES_RANGE, cleanup_cache, env_int, is_env_bypassed, private_cache  # noqa: E402
+from imgskim_common import (  # noqa: E402
+    EXT_BY_MIME,
+    MIN_BYTES_RANGE,
+    cleanup_cache,
+    env_int,
+    is_env_bypassed,
+    is_truthy_env,
+    private_cache,
+    record_stats,
+)
 from imgskim_hook import HOOK_SECONDS, shrink_bytes  # noqa: E402
 
 MIN_B64_LEN = env_int(
@@ -38,8 +47,8 @@ def offload(data, mime, cache=None):
             path.unlink(missing_ok=True)
             raise
     except OSError:
-        return {"type": "text", "text": "[imgskim：图片落盘失败，请检查缓存目录权限和剩余空间]"}
-    return {"type": "text", "text": f"[imgskim：图片已保存至 {path}]"}
+        return None
+    return path
 
 
 def _is_image_block(block):
@@ -76,16 +85,25 @@ def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cac
             return {"type": "text", "text": "[imgskim：图片 Base64 无效，无法落盘]"}
         return block
 
-    result = shrink_bytes(raw, mime, no_resize=no_resize, deadline=deadline) if shrink else None
-    if MODE == "offload":
-        if offload_cache_error:
-            return {"type": "text", "text": "[imgskim：图片落盘失败，请检查缓存目录权限和剩余空间]"}
-        # 大小阈值和编码收益只决定是否转码，不影响落盘。
-        return (
-            offload(result[0], result[1]["mime"], cache=offload_cache)
-            if result
-            else offload(raw, mime, cache=offload_cache)
+    result = None
+    if shrink and not offload_cache_error:
+        result = shrink_bytes(
+            raw,
+            mime,
+            no_resize=no_resize,
+            deadline=deadline,
+            track_stats=MODE != "offload",
+            reuse_cache=MODE != "offload",
         )
+    if MODE == "offload":
+        # 大小阈值和编码收益只决定是否转码，不影响落盘。
+        data, out_mime = (result[0], result[1]["mime"]) if result else (raw, mime)
+        saved = None if offload_cache_error else offload(data, out_mime, cache=offload_cache)
+        if shrink:
+            record_stats(result[1] if saved and result else {"changed": False})
+        if not saved:
+            return {"type": "text", "text": "[imgskim：图片落盘失败，请检查缓存目录权限和剩余空间]"}
+        return {"type": "text", "text": f"[imgskim：图片已保存至 {saved}]"}
     if not result:
         return block
 
@@ -101,13 +119,14 @@ def process_blocks(blocks, no_resize, deadline):
     """按原始顺序处理块列表：多图时启用有界并发并共享总预算，每批最多清理一次缓存。"""
     offload_cache = None
     offload_cache_error = False
-    if MODE == "offload" and any(_is_image_block(b) for b in blocks):
+    clean_inline = is_truthy_env("IMGSKIM_CACHE_CLEANUP") and not is_env_bypassed()
+    if (MODE == "offload" or clean_inline) and any(_is_image_block(b) for b in blocks):
         try:
             offload_cache = private_cache()
             # 每批 MCP 输出仅执行一次按需缓存清理。
             cleanup_cache(offload_cache)
         except OSError:
-            offload_cache_error = True
+            offload_cache_error = MODE == "offload"
 
     image_indices = [i for i, b in enumerate(blocks) if _is_image_block(b)]
     if len(image_indices) <= 1 or MAX_WORKERS <= 1:

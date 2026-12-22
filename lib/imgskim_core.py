@@ -19,11 +19,14 @@ from imgskim_common import (
     MIME_BY_EXT,
     MIN_BYTES_RANGE,
     QUALITY_RANGE,
+    BatchInputs,
     bypass,
     cache_status,
+    cache_target,
     cleanup_cache,
     debug_log,
     env_int,
+    has_byte_savings,
     image_limits,
     is_env_bypassed,
     private_cache,
@@ -31,7 +34,7 @@ from imgskim_common import (
     validate_int_range,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
@@ -267,13 +270,14 @@ def build_ffmpeg_command(executable, source, target, fmt, size, max_edge, qualit
     return cmd
 
 
-def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_format=None):
+def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_format=None, lossless=False):
     """调用选定编码器执行转码，并验证输出图片尺寸。"""
     name, executable = encoder
     width, height = size
     resize = max_edge is not None and all(size) and max(size) > max_edge
     if name == "cwebp":
-        cmd = [executable, "-quiet", "-q", str(quality), "-m", "4"]
+        options = ["-z", "7"] if lossless else ["-q", str(quality), "-m", "4"]
+        cmd = [executable, "-quiet", *options]
         if resize:
             cmd += ["-resize", str(max_edge), "0"] if width >= height else ["-resize", "0", str(max_edge)]
         cmd += [os.fspath(source), "-o", os.fspath(target)]
@@ -388,6 +392,8 @@ def slim_image(
     dry_run=False,
     output_dir=None,
     cache_dir=None,
+    content_digest=None,
+    inline_temp_dir=None,
     skip_cleanup=False,
     protected_paths=(),
     track_stats=True,
@@ -471,34 +477,40 @@ def slim_image(
             **original,
         }
 
-    key = (real_in, st.st_mtime_ns, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
+    # 本地文件沿用旧缓存键，内联图片只按已授权的响应内容识别，不依赖临时路径。
+    identity = (real_in, st.st_mtime_ns) if content_digest is None else (content_digest, ext)
+    key = (*identity, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
     digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
-    try:
-        if output_dir is not None:
-            out_dir = _prepare_output_dir(output_dir)
-            out_path = None
-            work_parent = out_dir
-            use_cache_hit = False
-        else:
-            cache = private_cache(cache_dir=cache_dir)
-            if not skip_cleanup:
-                cleanup_cache(cache, st, protected_paths=protected_paths)
-            out_path = cache / f"skim-{digest}{out_ext}"
-            if out_path.is_symlink():
-                return unchanged("unsafe_cache")
-            work_parent = cache
-            use_cache_hit = out_path.is_file()
 
-        if use_cache_hit:
-            dims = read_dims_fast(out_path)
-            new_bytes = out_path.stat().st_size
-            if not all(dims) or (not no_resize and max(dims) > max_edge):
-                return unchanged("encode_failed")
-            if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
-                return unchanged("no_gain")
-        else:
-            with tempfile.TemporaryDirectory(dir=work_parent) as work:
+    def cached_dimensions(path):
+        dims = read_dims_fast(path)
+        if not all(dims) or (not no_resize and max(dims) > max_edge):
+            return None
+        if no_resize and all(size) and dims != size:
+            return None
+        return dims
+
+    try:
+        out_dir = _prepare_output_dir(output_dir) if output_dir is not None else None
+        if out_dir is None:
+            try:
+                cache = private_cache(cache_dir=cache_dir)
+                if not skip_cleanup:
+                    cleanup_cache(cache, st, protected_paths=protected_paths)
+                out_path, new_bytes, dims = cache_target(cache, digest, out_ext, st, protected_paths, cached_dimensions)
+                work_dir = None if new_bytes else tempfile.TemporaryDirectory(dir=cache)
+            except OSError:
+                if inline_temp_dir is None:
+                    raise
+                # 只回退到 Hook 提供的私有临时目录，沿用本次编码预算。
+                out_dir = inline_temp_dir
+        if out_dir is not None:
+            out_path = None
+            work_dir = tempfile.TemporaryDirectory(dir=out_dir)
+
+        if work_dir is not None:
+            with work_dir as work:
                 source = real_in
                 if encoder[0] == "cwebp" and not _cwebp_direct(encoder[1], ext):
                     source = Path(work) / "source.png"
@@ -515,14 +527,25 @@ def slim_image(
                 if not all(dims) or (not no_resize and max(dims) > max_edge):
                     return unchanged("encode_failed")
                 new_bytes = target.stat().st_size
-                # 先在临时目录判断压缩收益，未缩放且收益不足 5% 时直接放弃，绝不写入或删除目标目录文件。
-                if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
+                if img_format == "png" and encoder[0] == "cwebp" and not has_byte_savings(st.st_size, new_bytes):
+                    # 复用原截止时间与缩放参数，从原图重试，绝不转码有损副本。
+                    retry_dims = encode(encoder, real_in, target, size, edge, quality, deadline, lossless=True)
+                    if retry_dims != dims:
+                        return unchanged("encode_failed")
+                    new_bytes = target.stat().st_size
+                if not has_byte_savings(st.st_size, new_bytes):
                     return unchanged("no_gain")
                 target.chmod(0o600)
-                if output_dir is not None:
+                if out_dir is None:
+                    try:
+                        os.replace(target, out_path)
+                    except OSError:
+                        if inline_temp_dir is None:
+                            raise
+                        # 发布时才发现缓存不可写，直接使用已编码的副本。
+                        out_dir = inline_temp_dir
+                if out_dir is not None:
                     out_path = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
-                else:
-                    os.replace(target, out_path)
     except PermissionError:
         return unchanged("unsafe_output" if output_dir is not None else "unsafe_cache")
     except subprocess.TimeoutExpired:
@@ -586,6 +609,7 @@ def batch_slim_images(
 ):
     """批量处理多个文件或目录，每批最多触发一次缓存清理。"""
     files = collect_image_inputs(paths, recursive=recursive)
+    protected = BatchInputs(files)
     results = []
     for idx, file_path in enumerate(files):
         res = slim_image(
@@ -597,7 +621,7 @@ def batch_slim_images(
             dry_run=dry_run,
             output_dir=output_dir,
             skip_cleanup=(idx > 0),
-            protected_paths=files,
+            protected_paths=protected,
         )
         results.append(res)
     return results
