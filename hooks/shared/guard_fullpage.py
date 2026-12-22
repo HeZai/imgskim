@@ -55,7 +55,6 @@ def main():
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
                         "additionalContext": WARNING,
                     }
                 },

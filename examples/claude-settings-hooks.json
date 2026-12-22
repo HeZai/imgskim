@@ -2,21 +2,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/usr/bin/python3 /path/to/imgskim/hooks/claude/shrink_read_image.py",
-            "timeout": 10
-          }
-        ]
-      },
-      {
         "matcher": "mcp__.*screenshot.*",
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 /path/to/imgskim/hooks/shared/guard_fullpage.py",
+            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
             "timeout": 5
           }
         ]
@@ -24,12 +14,22 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/claude/shrink_read_image.py\"",
+            "timeout": 20
+          }
+        ]
+      },
+      {
         "matcher": "mcp__.*(screenshot|computer|browser).*",
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 /path/to/imgskim/hooks/claude/shrink_mcp_image.py",
-            "timeout": 10
+            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/claude/shrink_mcp_image.py\"",
+            "timeout": 20
           }
         ]
       }

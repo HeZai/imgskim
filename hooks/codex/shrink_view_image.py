@@ -3,19 +3,11 @@
 
 import json
 import os
-import shutil
-import subprocess
 import sys
+from pathlib import Path
 
-
-def resolve_imgskim():
-    env_bin = os.environ.get("IMGSKIM_BIN")
-    if env_bin and os.path.isfile(env_bin):
-        return env_bin
-    repo_bin = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "bin", "imgskim"))
-    if os.path.isfile(repo_bin):
-        return repo_bin
-    return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from imgskim_hook import run_imgskim
 
 
 def main():
@@ -40,18 +32,8 @@ def main():
     if not os.path.isfile(resolved):
         return
 
-    try:
-        out = subprocess.check_output(
-            [resolve_imgskim(), resolved, "--min-bytes", "200000", "--json"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=8,
-        )
-        res = json.loads(out)
-    except Exception:
-        return
-
-    if not res.get("changed"):
+    res = run_imgskim(resolved)
+    if not res:
         return
 
     updated = dict(tool_input)

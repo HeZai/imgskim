@@ -27,9 +27,9 @@ Prompt Caching 只省 Token 费用，不省上行流量。无状态 HTTP 重放�
 
 | 组件 | 适用端 | 作用 |
 | :--- | :--- | :--- |
-| `bin/imgskim` | 共享核心 CLI | 将大图转为缓存 WebP（优先 `cwebp`，缺省回退 macOS `sips` JPEG 或 `ffmpeg` WebP）。原图零改动，临时缓存 24h 自动清理。 |
+| `bin/imgskim` | 共享核心 CLI | 将大图转为私有缓存副本，保留原图。优先使用 `cwebp`，可回退到 macOS `sips` JPEG 或 `ffmpeg` WebP。[缓存自动清理](#缓存清理)默认关闭。 |
 | `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` | 拦截 `view_image`，将大图路径重写为轻量 WebP 副本。 |
-| `hooks/claude/shrink_read_image.py` | Claude Code `PreToolUse` | 拦截 `Read` 读大图并重定向为 WebP（非图片文件直接退出，零开销）。 |
+| `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse` | 只压缩 `Read` 已获准返回的图片，保留原路径的权限检查。 |
 | `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse` | 通过 `updatedToolOutput` 压缩 MCP 返回的大 Base64 图片；`computer` 类工具自动 `--no-resize` 防止点击坐标偏移。 |
 | `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | 阻止未传落盘路径（`filePath`/`filename`）的内联 `fullPage` 整页截图。 |
 | `hooks/agy/image_guard.py` | Antigravity `PreToolUse` | `read_file` 未显式指定 `MediaResolution` 时默认设为 `low`（命中细节关键词设为 `medium`）；显式指定 `medium`/`high` 永远放行。 |
@@ -73,8 +73,29 @@ git clone https://github.com/HeZai/imgskim.git ~/app/imgskim
 | `IMGSKIM_MAX_EDGE` / `IMGSKIM_QUALITY` | `1280` / `78` | 普通档最大长边与编码质量 |
 | `IMGSKIM_DETAIL_MAX_EDGE` / `IMGSKIM_DETAIL_QUALITY` | `2048` / `85` | 细节/拼图档最大长边与编码质量 |
 | `IMGSKIM_EXTRA_KEYWORDS` | *(空)* | 逗号分隔的额外细节关键词（同时作用于细节档与 AGY `medium`） |
-| `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时剥离 MCP 内联 Base64，仅返回落盘路径 |
+| `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时将每张 MCP 图片替换为落盘路径。小图、编码失败或压缩无收益时保存原始字节。落盘失败时返回错误提示 |
 | `IMGSKIM_FULLPAGE_ACTION` | `block` | 设为 `warn` 时对内联 `fullPage` 仅提醒不拦截 |
+
+## 缓存清理
+
+**自动清理默认关闭。** CLI 和 Codex 生成的压缩副本、Claude MCP 的 `offload` 文件都保存在当前用户的私有目录中。目录权限为 `0700`，文件权限为 `0600`。Claude 内联转码的临时文件会在本次调用结束时释放。
+
+| 环境变量 | 默认值 | 作用 |
+| :--- | :--- | :--- |
+| `IMGSKIM_CACHE_CLEANUP` | `0` | 设为 `1` 启用自动清理 |
+| `IMGSKIM_CACHE_TTL_HOURS` | `24` | 保留小时数，须为正整数。无效值会跳过清理。单独设置时长不会开启清理 |
+| `IMGSKIM_CACHE_DIR` | 系统临时目录 | 缓存父目录，实际文件位于其下的 `imgskim-<UID>/` |
+
+以下配置会启用自动清理，保留最近 72 小时的文件。
+
+```bash
+export IMGSKIM_CACHE_CLEANUP=1
+export IMGSKIM_CACHE_TTL_HOURS=72
+```
+
+在启动 CLI 或 Agent 的环境中设置这些变量。每次查询压缩缓存或保存 `offload` 图片时，程序按文件修改时间清理最多 50 个过期文件，无需后台任务。它只处理专用目录中符合命名规则的 `skim-` 和 `mcp-` 普通文件，跳过当前输入、符号链接和子目录。
+
+清理后，先前返回的路径可能失效。系统也可能独立清理临时目录，长期需要的图片请另行保存。
 
 ## 开源协议
 

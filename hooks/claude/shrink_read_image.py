@@ -1,78 +1,52 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse Hook：无损拦截 Read 读大图，重定向到轻量 WebP 临时副本。"""
+"""Claude Code PostToolUse Hook：只压缩 Read 已获准返回的图片。"""
 
+import base64
 import json
 import os
-import shutil
-import subprocess
 import sys
+from pathlib import Path
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
-
-
-def resolve_imgskim():
-    env_bin = os.environ.get("IMGSKIM_BIN")
-    if env_bin and os.path.isfile(env_bin):
-        return env_bin
-    repo_bin = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "bin", "imgskim"))
-    if os.path.isfile(repo_bin):
-        return repo_bin
-    return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from imgskim_common import bypass
+from imgskim_hook import shrink_bytes
 
 
 def main():
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except ValueError:
         return
 
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
+    # 原路径只用于匹配旁路与细节档，不从磁盘重新读取源文件。
+    response = payload.get("tool_response")
+    if not isinstance(response, dict) or response.get("type") != "image":
         return
-
-    file_path = tool_input.get("file_path")
-    if not isinstance(file_path, str) or not file_path:
+    file = response.get("file")
+    path = (payload.get("tool_input") or {}).get("file_path")
+    if not isinstance(file, dict) or not isinstance(path, str) or not path:
         return
-
-    # 非图片文件直接退出，零外部进程开销
-    if os.path.splitext(file_path.lower())[1] not in IMAGE_EXTS:
-        return
-
-    resolved = file_path
-    if not os.path.isabs(resolved):
-        cwd = payload.get("cwd") or os.getcwd()
-        resolved = os.path.join(cwd, resolved)
-    if not os.path.isfile(resolved):
+    path = os.path.join(payload.get("cwd") or os.getcwd(), path)
+    if bypass(path):
         return
 
     try:
-        out = subprocess.check_output(
-            [resolve_imgskim(), resolved, "--min-bytes", "200000", "--json"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=8,
-        )
-        res = json.loads(out)
-    except Exception:
+        raw = base64.b64decode(file["base64"], validate=True)
+    except (KeyError, TypeError, ValueError):
         return
-
-    if not res.get("changed"):
+    result = shrink_bytes(raw, file.get("type") or "", source_path=path)
+    if not result:
         return
-
-    updated = dict(tool_input)
-    updated["file_path"] = res["path"]
-    print(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                    "updatedInput": updated,
-                }
-            },
-            ensure_ascii=False,
-        )
-    )
+    data, info = result
+    dimensions = dict(file.get("dimensions") or {})
+    dimensions.setdefault("originalWidth", info["orig_dims"][0])
+    dimensions.setdefault("originalHeight", info["orig_dims"][1])
+    dimensions["displayWidth"], dimensions["displayHeight"] = info["new_dims"]
+    updated = dict(file, base64=base64.b64encode(data).decode("ascii"), type=info["mime"], dimensions=dimensions)
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "updatedToolOutput": dict(response, file=updated),
+    }}))
 
 
 if __name__ == "__main__":

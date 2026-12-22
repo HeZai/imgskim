@@ -1,166 +1,96 @@
 #!/usr/bin/env python3
-"""Claude Code PostToolUse Hook：压缩 MCP 返回的大体积 Base64 图片为 WebP。"""
+"""Claude Code PostToolUse Hook：压缩 MCP 图片或将其保存为私有文件。"""
 
 import base64
 import json
 import os
-import shutil
-import subprocess
+import secrets
 import sys
-import tempfile
 import time
+from pathlib import Path
 
-MIN_B64_LEN = int(os.environ.get("IMGSKIM_MCP_MIN_B64") or os.environ.get("CLAUDE_MCP_IMG_MIN_B64") or "180000")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from imgskim_common import EXT_BY_MIME, cleanup_cache, env_int, private_cache
+from imgskim_hook import HOOK_SECONDS, shrink_bytes
+
+MIN_B64_LEN = env_int("IMGSKIM_MCP_MIN_B64", env_int("CLAUDE_MCP_IMG_MIN_B64", 180000))
 MODE = (os.environ.get("IMGSKIM_MCP_MODE") or os.environ.get("CLAUDE_MCP_IMG_MODE") or "shrink").strip().lower()
 
-MIME_TO_EXT = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/jpg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
 
-
-def resolve_imgskim():
-    env_bin = os.environ.get("IMGSKIM_BIN")
-    if env_bin and os.path.isfile(env_bin):
-        return env_bin
-    repo_bin = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "bin", "imgskim"))
-    if os.path.isfile(repo_bin):
-        return repo_bin
-    return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
-
-
-def shrink_b64_block(block, idx, no_resize, imgskim_bin):
-    if not isinstance(block, dict) or block.get("type") != "image":
-        return (block, False)
-
-    # 同时兼容 Anthropic ImageBlock(source.data) 与 MCP 原始 ImageContent(data)
-    if isinstance(block.get("source"), dict) and block["source"].get("type") == "base64":
-        style = "anthropic"
-        b64 = block["source"].get("data") or ""
-        mime = block["source"].get("media_type") or "image/png"
-    elif isinstance(block.get("data"), str):
-        style = "mcp"
-        b64 = block.get("data") or ""
-        mime = block.get("mimeType") or "image/png"
-    else:
-        return (block, False)
-
-    if len(b64) <= MIN_B64_LEN:
-        return (block, False)
-
+def offload(data, mime):
     try:
-        raw = base64.b64decode(b64)
-    except Exception:
-        return (block, False)
-
-    ext = MIME_TO_EXT.get(mime.lower(), ".png")
-    ts = int(time.time() * 1000)
-    in_path = os.path.join(tempfile.gettempdir(), "imgskim-mcp-{}-{}-{}{}".format(ts, os.getpid(), idx, ext))
-    try:
-        with open(in_path, "wb") as f:
-            f.write(raw)
-        cmd = [imgskim_bin, in_path, "--min-bytes", "100000", "--json"]
-        if no_resize:
-            cmd.append("--no-resize")
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=8)
-        res = json.loads(out)
-    except Exception:
-        if os.path.exists(in_path):
-            try:
-                os.remove(in_path)
-            except OSError:
-                pass
-        return (block, False)
-
-    if os.path.exists(in_path):
+        cache = private_cache()
+        cleanup_cache(cache)
+        ext = EXT_BY_MIME.get(mime.lower(), ".bin")
+        path = cache / f"mcp-{secrets.token_hex(16)}{ext}"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.remove(in_path)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
         except OSError:
-            pass
+            path.unlink(missing_ok=True)
+            raise
+    except OSError:
+        return {"type": "text", "text": "[imgskim：图片落盘失败，请检查缓存目录权限和剩余空间]"}
+    return {"type": "text", "text": f"[imgskim：图片已保存至 {path}]"}
 
-    if not res.get("changed"):
-        return (block, False)
 
-    out_path = res["path"]
-    if MODE == "offload":
-        return (
-            {"type": "text", "text": "[imgskim: MCP image offloaded to {}; inspect via subagent if needed]".format(out_path)},
-            True,
-        )
+def shrink_b64_block(block, no_resize, deadline):
+    if not isinstance(block, dict) or block.get("type") != "image":
+        return block
 
+    # 同时兼容 Anthropic ImageBlock(source.data) 与 MCP 原始 ImageContent(data)。
+    source = block.get("source")
+    anthropic = isinstance(source, dict) and source.get("type") == "base64"
+    image = source if anthropic else block
+    mime_key = "media_type" if anthropic else "mimeType"
+    b64 = image.get("data")
+    mime = image.get(mime_key) or "image/png"
+    if not isinstance(b64, str) or not isinstance(mime, str):
+        return block
+    shrink = len(b64) > MIN_B64_LEN
+    if not shrink and MODE != "offload":
+        return block
     try:
-        with open(out_path, "rb") as f:
-            new_b64 = base64.b64encode(f.read()).decode("ascii")
-    except Exception:
-        return (block, False)
+        raw = base64.b64decode(b64, validate=True)
+    except ValueError:
+        if MODE == "offload":
+            return {"type": "text", "text": "[imgskim：图片 Base64 无效，无法落盘]"}
+        return block
 
-    if len(new_b64) >= len(b64):
-        return (block, False)
+    result = shrink_bytes(raw, mime, no_resize=no_resize, deadline=deadline) if shrink else None
+    if MODE == "offload":
+        # 大小阈值和编码收益只决定是否转码，不影响落盘。
+        return offload(result[0], result[1]["mime"]) if result else offload(raw, mime)
+    if not result:
+        return block
 
-    new_mime = res.get("mime") or "image/webp"
-    if style == "anthropic":
-        new_block = dict(block)
-        new_src = dict(block["source"])
-        new_src["media_type"] = new_mime
-        new_src["data"] = new_b64
-        new_block["source"] = new_src
-    else:
-        new_block = dict(block)
-        new_block["mimeType"] = new_mime
-        new_block["data"] = new_b64
-
-    return (new_block, True)
-
-
-def process_blocks(blocks, no_resize, imgskim_bin):
-    changed = False
-    out_blocks = []
-    for idx, blk in enumerate(blocks):
-        new_blk, chg = shrink_b64_block(blk, idx, no_resize, imgskim_bin)
-        if chg:
-            changed = True
-        out_blocks.append(new_blk)
-    return (out_blocks, changed)
+    data, info = result
+    updated = {**image, mime_key: info["mime"], "data": base64.b64encode(data).decode("ascii")}
+    return dict(block, source=updated) if anthropic else updated
 
 
 def main():
+    deadline = time.monotonic() + HOOK_SECONDS
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except ValueError:
         return
 
-    tool_name = str(payload.get("tool_name") or "").lower()
-    resp = payload.get("tool_response")
-    # 对基于绝对像素坐标点击的 computer-use 工具仅转码不缩放，防止坐标偏移
-    no_resize = "computer" in tool_name
-    imgskim_bin = resolve_imgskim()
-
-    if isinstance(resp, list):
-        new_resp, changed = process_blocks(resp, no_resize, imgskim_bin)
-    elif isinstance(resp, dict) and isinstance(resp.get("content"), list):
-        new_content, changed = process_blocks(resp["content"], no_resize, imgskim_bin)
-        new_resp = dict(resp)
-        new_resp["content"] = new_content
-    else:
+    # 基于绝对像素坐标的 computer-use 工具只转码，不缩放。
+    no_resize = "computer" in str(payload.get("tool_name") or "").lower()
+    response = payload.get("tool_response")
+    blocks = response.get("content") if isinstance(response, dict) else response
+    if not isinstance(blocks, list):
         return
-
-    if not changed:
+    updated = [shrink_b64_block(block, no_resize, deadline) for block in blocks]
+    if updated == blocks:
         return
-
-    print(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "updatedToolOutput": new_resp,
-                }
-            },
-            ensure_ascii=False,
-        )
-    )
+    result = dict(response, content=updated) if isinstance(response, dict) else updated
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "updatedToolOutput": result,
+    }}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

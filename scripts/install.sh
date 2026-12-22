@@ -3,6 +3,14 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${HOME}/.local/bin"
+TARGET="${BIN_DIR}/imgskim"
+
+if [[ -e "${TARGET}" || -L "${TARGET}" ]]; then
+  if [[ ! -L "${TARGET}" || ! "${TARGET}" -ef "${REPO_DIR}/bin/imgskim" ]]; then
+    echo "安装中止，已有文件或其他链接占用 ${TARGET}，请先确认并手动移走。" >&2
+    exit 1
+  fi
+fi
 
 mkdir -p "${BIN_DIR}"
 chmod +x \
@@ -13,7 +21,9 @@ chmod +x \
   "${REPO_DIR}/hooks/shared/guard_fullpage.py" \
   "${REPO_DIR}/hooks/agy/image_guard.py"
 
-ln -sf "${REPO_DIR}/bin/imgskim" "${BIN_DIR}/imgskim"
+if [[ ! -L "${TARGET}" ]]; then
+  ln -s "${REPO_DIR}/bin/imgskim" "${TARGET}"
+fi
 echo "Linked: ${BIN_DIR}/imgskim -> ${REPO_DIR}/bin/imgskim"
 
 if command -v cwebp >/dev/null 2>&1 || [ -x /opt/homebrew/bin/cwebp ] || [ -x /usr/local/bin/cwebp ]; then
