@@ -1,0 +1,82 @@
+{
+  "schema_version": "1.0",
+  "agent": "codex",
+  "hook": "hooks/codex/shrink_view_image.py",
+  "source": "Codex CLI PreToolUse hook protocol (view_image)",
+  "cases": [
+    {
+      "name": "remote_https_ignored",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_input": {
+          "path": "https://example.com/image.png"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "remote_flag_relative_path_matching_local_file_ignored",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_target_is_remote": true,
+        "tool_input": {
+          "path": "{{LOCAL_PNG}}"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "remote_flag_absolute_path_matching_local_file_ignored",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_target_is_remote": true,
+        "tool_input": {
+          "path": "{{LOCAL_PNG_ABS}}"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "review_only_ignored",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_input": {
+          "path": "{{LOCAL_PNG}}",
+          "review_only": true
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "missing_cwd_ignored",
+      "input": {
+        "tool_input": {
+          "path": "{{LOCAL_PNG}}"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "malformed_tool_input_degrades_safely",
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_input": "not-a-dict"
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "valid_local_image_rewritten_with_allow_pair",
+      "requires_webp": true,
+      "input": {
+        "cwd": "{{CWD}}",
+        "tool_input": {
+          "path": "{{LOCAL_PNG}}",
+          "detail": "auto"
+        }
+      },
+      "expect_event": "PreToolUse",
+      "expect_decision": "allow",
+      "expect_updated_input_has_path": true
+    }
+  ]
+}

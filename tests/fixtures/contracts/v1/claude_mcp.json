@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "agent": "claude_mcp",
+  "hook": "hooks/claude/shrink_mcp_image.py",
+  "source": "Claude Code PostToolUse hook protocol (MCP ImageContent & Anthropic ImageBlock)",
+  "cases": [
+    {
+      "name": "unknown_mime_block_passes_through",
+      "input": {
+        "tool_name": "mcp__browser__screenshot",
+        "tool_response": [
+          {
+            "type": "image",
+            "mimeType": "image/x-unknown",
+            "data": "{{PNG_B64}}"
+          }
+        ]
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "non_list_content_degrades_safely",
+      "input": {
+        "tool_name": "mcp__browser__screenshot",
+        "tool_response": {
+          "content": "plain-text"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "anthropic_source_block_isomorphic_rewrite",
+      "requires_webp": true,
+      "env": {
+        "IMGSKIM_MCP_MIN_B64": "0"
+      },
+      "input": {
+        "tool_name": "mcp__browser__screenshot",
+        "tool_response": {
+          "content": [
+            {
+              "type": "image",
+              "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "{{PNG_B64}}"
+              }
+            }
+          ],
+          "isError": false
+        }
+      },
+      "expect_event": "PostToolUse",
+      "expect_is_dict_response": true,
+      "expect_first_media_type": "image/webp"
+    }
+  ]
+}

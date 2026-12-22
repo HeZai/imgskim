@@ -1,11 +1,21 @@
-"""CLI 和 Hook 共用的图片规则与私有缓存。"""
+"""CLI 和 Hook 共用的图片规则、私有缓存、诊断与本地统计。"""
 
+import getpass
+import hashlib
+import json
 import os
 import re
 import stat
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 MIME_BY_EXT = {
     ".png": "image/png",
@@ -21,77 +31,553 @@ MIME_BY_EXT = {
 }
 EXT_BY_MIME = {mime: ext for ext, mime in MIME_BY_EXT.items()}
 EXT_BY_MIME["image/jpg"] = ".jpg"
+
 DEFAULT_DETAIL_KEYWORDS = ("contact", "sheet", "grid", "sprite", "review", "delivery", "compare", "diff")
 ENCODE_SECONDS = 15
 
+# 数值型参数的安全范围约束
+MAX_EDGE_RANGE = (1, 65536)
+QUALITY_RANGE = (0, 100)
+MIN_BYTES_RANGE = (0, 1024 * 1024 * 1024)
+CACHE_TTL_RANGE = (1, 87600)
+SCAN_LIMIT_DEFAULT = 256
+REMOVE_LIMIT_DEFAULT = 50
 
-def env_int(name, default):
+# 旧环境变量到新环境变量的兼容映射
+LEGACY_ENV_MAP = {
+    "CLAUDE_MCP_IMG_MIN_B64": "IMGSKIM_MCP_MIN_B64",
+    "CLAUDE_MCP_IMG_MODE": "IMGSKIM_MCP_MODE",
+    "AGENT_FULLPAGE_ACTION": "IMGSKIM_FULLPAGE_ACTION",
+}
+
+_MANAGED_CACHE_RE = re.compile(r"skim-[0-9a-f]{16}\.(webp|jpg)|mcp-[0-9a-f]{32}\.[a-z]+")
+_CLEANUP_CURSOR_NAME = ".cleanup-cursor"
+_STATS_FILENAME = "stats.json"
+_STATS_LOCK_NAME = ".stats.lock"
+_STATS_LOCK = threading.Lock()
+
+
+def is_truthy_env(name):
+    """判断环境变量是否为开启状态。"""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def redact_path(path):
+    """对路径进行脱敏处理，仅保留主目录缩写或文件名与短哈希。"""
+    if not path:
+        return "<empty>"
+    text = str(path)
+    home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if home and text.startswith(home):
+        text = "~" + text[len(home) :]
+    name = os.path.basename(text) or text
+    digest = hashlib.sha256(str(path).encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"{name}#{digest}"
+
+
+def debug_log(event, **fields):
+    """在启用 IMGSKIM_DEBUG 时向 stderr 输出脱敏后的诊断日志。"""
+    if not is_truthy_env("IMGSKIM_DEBUG"):
+        return
+    safe = {}
+    for key, val in fields.items():
+        if "path" in key or key in ("file", "cwd", "dir", "cache"):
+            safe[key] = redact_path(val)
+        else:
+            safe[key] = val
     try:
-        return int(os.environ.get(name, default))
-    except ValueError:
+        sys.stderr.write(f"[imgskim:debug] {event} {json.dumps(safe, ensure_ascii=False)}\n")
+    except OSError:
+        pass
+
+
+def env_int(name, default, *, min_value=None, max_value=None):
+    """读取整数环境变量，超界或格式无效时安全回退到默认值。"""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
         return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        debug_log("invalid_env_int", var=name, default=default)
+        return default
+    if min_value is not None and value < min_value:
+        debug_log("env_int_below_min", var=name, min_value=min_value, default=default)
+        return default
+    if max_value is not None and value > max_value:
+        debug_log("env_int_above_max", var=name, max_value=max_value, default=default)
+        return default
+    return value
 
 
-def image_paths(path):
-    return os.path.abspath(path).lower(), os.path.realpath(path).lower()
+def validate_int_range(value, name, *, min_value=None, max_value=None):
+    """校验显式传入的整数参数范围，非法时抛出 ValueError。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"参数 {name} 必须为整数 / {name} must be an integer")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"参数 {name} 不能小于 {min_value} / {name} must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"参数 {name} 不能大于 {max_value} / {name} must be <= {max_value}")
+    return value
 
 
-def bypass(path):
-    return any(".orig." in os.path.basename(p) for p in image_paths(path))
+def image_paths(path, *, real_path=None):
+    """同时返回规范绝对路径与解析软链接后的真实路径（小写）。"""
+    return os.path.abspath(path).lower(), (real_path or os.path.realpath(path)).lower()
 
 
-def image_limits(path):
-    override = os.environ.get("IMGSKIM_DETAIL_KEYWORDS")
-    keys = list(DEFAULT_DETAIL_KEYWORDS) if override is None else override.split(",")
-    keys.extend(os.environ.get("IMGSKIM_EXTRA_KEYWORDS", "").split(","))
-    keywords = [k.strip().lower() for k in keys if k.strip()]
-    if any(k in p for p in image_paths(path) for k in keywords):
-        return "detail", env_int("IMGSKIM_DETAIL_MAX_EDGE", 2048), env_int("IMGSKIM_DETAIL_QUALITY", 85)
-    return "normal", env_int("IMGSKIM_MAX_EDGE", 1280), env_int("IMGSKIM_QUALITY", 78)
+def is_env_bypassed():
+    """检查是否通过 IMGSKIM_BYPASS 环境变量启用了临时旁路。"""
+    return is_truthy_env("IMGSKIM_BYPASS")
 
 
-def private_cache():
+def bypass(path, *, real_path=None):
+    """判断路径是否命中 .orig. 旁路规则或临时环境变量旁路。"""
+    if is_env_bypassed():
+        return True
+    return any(".orig." in os.path.basename(p) for p in image_paths(path, real_path=real_path))
+
+
+def parse_keywords(raw):
+    """解析逗号分隔的关键词列表，去除空白并转小写。"""
+    if not raw:
+        return ()
+    return tuple(k.strip().lower() for k in str(raw).split(",") if k.strip())
+
+
+def resolve_keywords(override_env="IMGSKIM_DETAIL_KEYWORDS", default=DEFAULT_DETAIL_KEYWORDS):
+    """合并独立覆盖关键词与 IMGSKIM_EXTRA_KEYWORDS。"""
+    override = os.environ.get(override_env)
+    base = parse_keywords(override) if override is not None else tuple(default)
+    extra = parse_keywords(os.environ.get("IMGSKIM_EXTRA_KEYWORDS", ""))
+    return base + extra
+
+
+def _keyword_pattern(keyword):
+    """为单个关键词构造边界正则，避免 preview 误匹配 review。"""
+    prefix = "(?<![a-z])" if keyword[0].isascii() and keyword[0].isalpha() else ""
+    suffix = "(?![a-z])" if keyword[-1].isascii() and keyword[-1].isalpha() else ""
+    return re.compile(prefix + re.escape(keyword) + suffix)
+
+
+def matches_keywords(path, keywords, *, real_path=None):
+    """按词边界同时检查原路径与软链接目标路径，降低子串误匹配。"""
+    if not keywords:
+        return False
+    paths = image_paths(path, real_path=real_path)
+    patterns = [_keyword_pattern(k) for k in keywords if k]
+    return any(pat.search(p) for p in paths for pat in patterns)
+
+
+def image_limits(path, *, real_path=None):
+    """根据路径关键词返回档位（detail/normal）、最大长边与编码质量。"""
+    keywords = resolve_keywords("IMGSKIM_DETAIL_KEYWORDS", DEFAULT_DETAIL_KEYWORDS)
+    if matches_keywords(path, keywords, real_path=real_path):
+        return (
+            "detail",
+            env_int("IMGSKIM_DETAIL_MAX_EDGE", 2048, min_value=MAX_EDGE_RANGE[0], max_value=MAX_EDGE_RANGE[1]),
+            env_int("IMGSKIM_DETAIL_QUALITY", 85, min_value=QUALITY_RANGE[0], max_value=QUALITY_RANGE[1]),
+        )
+    return (
+        "normal",
+        env_int("IMGSKIM_MAX_EDGE", 1280, min_value=MAX_EDGE_RANGE[0], max_value=MAX_EDGE_RANGE[1]),
+        env_int("IMGSKIM_QUALITY", 78, min_value=QUALITY_RANGE[0], max_value=QUALITY_RANGE[1]),
+    )
+
+
+def _is_posix():
+    return os.name == "posix" and hasattr(os, "getuid")
+
+
+def _user_tag():
+    """生成当前用户的目录隔离标识，非 POSIX 环境安全降级。"""
+    if _is_posix():
+        return str(os.getuid())
+    try:
+        user = getpass.getuser()
+    except (OSError, KeyError, ImportError):
+        user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", user) or "user"
+
+
+def _default_cache_root():
+    """优先使用用户私有缓存根目录，避免共享临时目录冲突。"""
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg).expanduser().absolute()
+    home_env = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if home_env:
+        home = Path(home_env).expanduser().absolute()
+        if home.is_dir():
+            if sys.platform == "darwin":
+                return home / "Library" / "Caches"
+            if os.name == "nt":
+                local_app = os.environ.get("LOCALAPPDATA")
+                return Path(local_app).absolute() if local_app else home / ".cache"
+            return home / ".cache"
+    return Path(tempfile.gettempdir()).absolute()
+
+
+def cache_dir_path():
+    """返回私有缓存目录的路径（不主动创建）。"""
+    configured = os.environ.get("IMGSKIM_CACHE_DIR")
+    root = Path(configured).expanduser().absolute() if configured else _default_cache_root()
+    return root / f"imgskim-{_user_tag()}"
+
+
+def _check_private_dir(target, purpose):
+    """只检查已有目录，不跟随软链接，也不创建或更改目录。"""
+    st = target.lstat()
+    if not stat.S_ISDIR(st.st_mode) or (_is_posix() and (st.st_uid != os.getuid() or st.st_mode & 0o077)):
+        raise PermissionError(f"不安全的{purpose}目录：{target}")
+
+
+def private_cache(cache_dir=None):
+    """创建并校验用户私有缓存目录，POSIX 下严格校验目录类型、属主与 0700 权限。"""
     # 自定义位置也只作为父目录，不改变已有目录的权限或接管其中的文件。
-    root = Path(os.environ.get("IMGSKIM_CACHE_DIR") or tempfile.gettempdir()).absolute()
+    configured = cache_dir if cache_dir is not None else os.environ.get("IMGSKIM_CACHE_DIR")
+    root = Path(configured).expanduser().absolute() if configured else _default_cache_root()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cache = root / f"imgskim-{os.getuid()}"
+    cache = root / f"imgskim-{_user_tag()}"
     cache.mkdir(mode=0o700, exist_ok=True)
-    st = cache.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise PermissionError(f"不安全的缓存目录：{cache}")
+    _check_private_dir(cache, "缓存")
     return cache
 
 
-def cleanup_cache(cache, source=None):
-    if os.environ.get("IMGSKIM_CACHE_CLEANUP", "").strip().lower() not in ("1", "true", "yes", "on"):
-        return
-    try:
-        hours = int(os.environ.get("IMGSKIM_CACHE_TTL_HOURS", "24"))
-        if hours <= 0:
-            return
-        cutoff = time.time() - hours * 3600
-    except (ValueError, OverflowError):
-        return
+def _is_managed_cache_name(name):
+    if not _MANAGED_CACHE_RE.fullmatch(name):
+        return False
+    return Path(name).suffix in MIME_BY_EXT or name.endswith(".bin")
 
+
+def _read_cleanup_cursor(cache):
+    cursor_path = cache / _CLEANUP_CURSOR_NAME
+    try:
+        st = cursor_path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return 0
+        raw = cursor_path.read_text(encoding="utf-8").strip()
+        offset = int(raw)
+        return max(0, offset)
+    except (OSError, ValueError):
+        return 0
+
+
+def _write_cleanup_cursor(cache, offset):
+    cursor_path = cache / _CLEANUP_CURSOR_NAME
+    try:
+        if cursor_path.is_symlink():
+            return
+        tmp = cache / f"{_CLEANUP_CURSOR_NAME}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(str(max(0, int(offset))))
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+        os.replace(tmp, cursor_path)
+    except OSError:
+        pass
+
+
+def _cache_ttl_hours(override=None):
+    """仅在未配置时使用默认值，避免无效配置意外缩短保留期。"""
+    name = "IMGSKIM_CACHE_TTL_HOURS"
+    if override is None:
+        try:
+            override = int(os.environ.get(name, "24"))
+        except ValueError as exc:
+            raise ValueError(f"{name} 必须为整数") from exc
+    else:
+        name = "--ttl-hours"
+    return validate_int_range(override, name, min_value=CACHE_TTL_RANGE[0], max_value=CACHE_TTL_RANGE[1])
+
+
+def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_remove=REMOVE_LIMIT_DEFAULT):
+    """按需清理过期缓存文件：限制单次 stat() 预算与删除上限，并通过游标保证跨次持续推进。
+
+    注意：由于 os.scandir 无法按偏移量随机 seek，跳过 offset 项时仍需枚举前缀目录项（不调用 stat）；
+    IMGSKIM_CACHE_SCAN_LIMIT / max_scan 限制的是单次对受管文件执行 stat() 检查的数量，而非目录枚举总项数。
+    """
+    if not is_truthy_env("IMGSKIM_CACHE_CLEANUP"):
+        return 0
+    try:
+        cutoff = time.time() - _cache_ttl_hours() * 3600
+    except ValueError:
+        return 0
+
+    # 按文件身份保护整批输入，包括通过硬链接或软链接引用的缓存图片。
+    protected = set()
+    if source is not None:
+        protected.add((source.st_dev, source.st_ino))
+    for path in protected_paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return 0
+        protected.add((st.st_dev, st.st_ino))
+
+    stat_limit = (
+        max_scan
+        if max_scan is not None
+        else env_int("IMGSKIM_CACHE_SCAN_LIMIT", SCAN_LIMIT_DEFAULT, min_value=1, max_value=100000)
+    )
+    offset = _read_cleanup_cursor(cache)
     removed = 0
+    stat_calls = 0
+    seen = 0
+    reached_end = True
+
     try:
         with os.scandir(cache) as entries:
             for entry in entries:
-                if not re.fullmatch(r"skim-[0-9a-f]{16}\.(webp|jpg)|mcp-[0-9a-f]{32}\.[a-z]+", entry.name):
+                if seen < offset:
+                    seen += 1
                     continue
-                if Path(entry.name).suffix not in MIME_BY_EXT and not entry.name.endswith(".bin"):
+                seen += 1
+                if not _is_managed_cache_name(entry.name):
                     continue
+                stat_calls += 1
                 try:
                     st = entry.stat(follow_symlinks=False)
-                    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
-                        continue
-                    if source is not None and os.path.samestat(st, source):
-                        continue
-                    os.unlink(entry.path)
-                    removed += 1
-                    if removed >= 50:
-                        break
+                    if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                        if (st.st_dev, st.st_ino) not in protected:
+                            os.unlink(entry.path)
+                            removed += 1
+                except OSError:
+                    pass
+                if removed >= max_remove or stat_calls >= stat_limit:
+                    reached_end = False
+                    break
+    except OSError:
+        return removed
+
+    # 若游标已超出当前目录项数或本次遍历到末尾，则重置为 0；否则记录下次续扫偏移以保证持续推进。
+    next_offset = 0 if reached_end else max(0, seen - removed)
+    if next_offset != offset:
+        _write_cleanup_cursor(cache, next_offset)
+    return removed
+
+
+def cache_status(cache=None):
+    """统计私有缓存目录中的受管文件数量、体积与过期情况，不修改任何文件。"""
+    target = Path(cache) if cache is not None else cache_dir_path()
+    info = {
+        "dir": str(target),
+        "exists": False,
+        "auto_cleanup": is_truthy_env("IMGSKIM_CACHE_CLEANUP"),
+        "managed_files": 0,
+        "managed_bytes": 0,
+        "expired_files": 0,
+        "expired_bytes": 0,
+        "other_entries": 0,
+    }
+    try:
+        info["ttl_hours"] = _cache_ttl_hours()
+        cutoff = time.time() - info["ttl_hours"] * 3600
+    except ValueError as exc:
+        info.update(ttl_hours=None, ttl_error=str(exc), auto_cleanup=False)
+        cutoff = None
+    try:
+        _check_private_dir(target, "缓存")
+        info["exists"] = True
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if entry.name in (_CLEANUP_CURSOR_NAME, _STATS_FILENAME, _STATS_LOCK_NAME):
+                    continue
+                try:
+                    est = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
+                if stat.S_ISREG(est.st_mode) and _is_managed_cache_name(entry.name):
+                    info["managed_files"] += 1
+                    info["managed_bytes"] += est.st_size
+                    if cutoff is not None and est.st_mtime < cutoff:
+                        info["expired_files"] += 1
+                        info["expired_bytes"] += est.st_size
+                else:
+                    info["other_entries"] += 1
+    except FileNotFoundError:
+        pass
+    except OSError:
+        info.update(exists=True, unsafe=True)
+    return info
+
+
+def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run=False):
+    """显式安全清理私有缓存中的受管文件，绝不触碰原图、无关文件、软链接或子目录。"""
+    target = Path(cache) if cache is not None else cache_dir_path()
+    result = {
+        "dir": str(target),
+        "removed_files": 0,
+        "freed_bytes": 0,
+        "remaining_files": 0,
+        "all_files": bool(all_files),
+    }
+    if dry_run:
+        result.update(dry_run=True, would_remove_files=0, would_free_bytes=0)
+    cutoff = time.time() - _cache_ttl_hours(ttl_hours) * 3600
+    try:
+        _check_private_dir(target, "缓存")
+    except FileNotFoundError:
+        return result
+
+    with os.scandir(target) as entries:
+        for entry in entries:
+            if not _is_managed_cache_name(entry.name):
+                continue
+            try:
+                est = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(est.st_mode):
+                    continue
+                if all_files or est.st_mtime < cutoff:
+                    if dry_run:
+                        result["would_remove_files"] += 1
+                        result["would_free_bytes"] += est.st_size
+                    else:
+                        os.unlink(entry.path)
+                        result["removed_files"] += 1
+                        result["freed_bytes"] += est.st_size
+                        continue
+                result["remaining_files"] += 1
+            except OSError:
+                continue
+    if not dry_run:
+        _write_cleanup_cursor(target, 0)
+    return result
+
+
+def stats_enabled():
+    """是否开启本地聚合节省统计（默认关闭）。"""
+    return is_truthy_env("IMGSKIM_STATS")
+
+
+def _empty_stats():
+    return {
+        "enabled": stats_enabled(),
+        "total_runs": 0,
+        "changed_runs": 0,
+        "orig_bytes": 0,
+        "new_bytes": 0,
+        "saved_bytes": 0,
+        "by_encoder": {},
+    }
+
+
+def stats_dir_path():
+    """返回本地聚合统计目录路径（独立于单次转码临时目录）。"""
+    configured = os.environ.get("IMGSKIM_STATS_DIR")
+    if configured:
+        return Path(configured).expanduser().absolute()
+    return cache_dir_path()
+
+
+def private_stats_dir():
+    """创建并校验用于持久化聚合统计的私有目录。"""
+    configured = os.environ.get("IMGSKIM_STATS_DIR")
+    if not configured:
+        return private_cache()
+    target = Path(configured).expanduser().absolute()
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_private_dir(target, "统计")
+    return target
+
+
+def read_stats(cache=None):
+    """读取本地聚合节省统计（不含路径或图片内容）。"""
+    data = _empty_stats()
+    target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
+    try:
+        _check_private_dir(target.parent, "统计")
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return data
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            for key in ("total_runs", "changed_runs", "orig_bytes", "new_bytes", "saved_bytes"):
+                if isinstance(loaded.get(key), int) and loaded[key] >= 0:
+                    data[key] = loaded[key]
+            if isinstance(loaded.get("by_encoder"), dict):
+                data["by_encoder"] = {
+                    str(k): int(v) for k, v in loaded["by_encoder"].items() if isinstance(v, int) and v >= 0
+                }
+    except (OSError, ValueError, TypeError):
+        pass
+    data["enabled"] = stats_enabled()
+    return data
+
+
+def _update_stats_unlocked(target_dir, result):
+    stats_path = target_dir / _STATS_FILENAME
+    if stats_path.is_symlink():
+        return
+    data = read_stats(target_dir)
+    data["total_runs"] += 1
+    orig_b = result.get("orig_bytes")
+    new_b = result.get("new_bytes")
+    if result.get("changed") and isinstance(orig_b, int) and isinstance(new_b, int):
+        data["changed_runs"] += 1
+        data["orig_bytes"] += max(0, orig_b)
+        data["new_bytes"] += max(0, new_b)
+        data["saved_bytes"] += max(0, orig_b - new_b)
+        enc = result.get("encoder")
+        if isinstance(enc, str) and enc:
+            data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
+    payload = {k: v for k, v in data.items() if k != "enabled"}
+    tmp = target_dir / f"{_STATS_FILENAME}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, stats_path)
+
+
+def record_stats(result, cache=None):
+    """在启用 IMGSKIM_STATS 时并发安全地记录聚合体积节省统计（无路径、无图像、无外传）。"""
+    if not stats_enabled() or not isinstance(result, dict):
+        return
+    try:
+        target_dir = Path(cache) if cache is not None else private_stats_dir()
+        lock_path = target_dir / _STATS_LOCK_NAME
+        if lock_path.is_symlink():
+            return
+        with _STATS_LOCK:
+            if fcntl is not None:
+                flags = os.O_RDWR | os.O_CREAT
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                lock_fd = os.open(lock_path, flags, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    try:
+                        _update_stats_unlocked(target_dir, result)
+                    finally:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+            else:
+                _update_stats_unlocked(target_dir, result)
     except OSError:
         pass
+
+
+def reset_stats(cache=None, *, dry_run=False):
+    """返回是否有可重置的统计文件，预览时不执行删除。"""
+    target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
+    try:
+        _check_private_dir(target.parent, "统计")
+        if not stat.S_ISREG(target.lstat().st_mode):
+            return False
+        if not dry_run:
+            target.unlink()
+        return True
+    except FileNotFoundError:
+        return False

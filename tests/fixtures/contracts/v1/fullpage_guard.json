@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "agent": "shared_fullpage_guard",
+  "hook": "hooks/shared/guard_fullpage.py",
+  "source": "Claude Code & Codex shared PreToolUse fullPage screenshot guard",
+  "cases": [
+    {
+      "name": "inline_fullpage_denied_by_default",
+      "input": {
+        "tool_input": {
+          "fullPage": true
+        }
+      },
+      "expect_decision": "deny"
+    },
+    {
+      "name": "fullpage_with_filepath_allowed",
+      "input": {
+        "tool_input": {
+          "fullPage": true,
+          "filePath": "out.png"
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "warn_mode_emits_additional_context_without_decision",
+      "env": {
+        "IMGSKIM_FULLPAGE_ACTION": "warn"
+      },
+      "input": {
+        "tool_input": {
+          "full_page": "true"
+        }
+      },
+      "expect_additional_context": true
+    },
+    {
+      "name": "legacy_env_var_compatible",
+      "env": {
+        "AGENT_FULLPAGE_ACTION": "warn"
+      },
+      "input": {
+        "tool_input": {
+          "fullscreen": "1"
+        }
+      },
+      "expect_additional_context": true
+    }
+  ]
+}

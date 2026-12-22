@@ -23,16 +23,28 @@ Measured locally on macOS (`cwebp 1.6.0`, minimal desktop `PATH`):
 
 > **Multi-turn impact (30 turns, 10 images = 255 stateless replays):** raw Retina PNGs `~1.0 GB` → `1280px` WebP `~40 MB` (**-96%**) → combined with subagent isolation `~4.8 MB` (**212× less**).
 
-## What's Included
+## What's Included & Agent Hook Scope
 
-| Component | Target | What It Does |
+Each agent supports a different upstream hook protocol. `imgskim` aligns strictly with what each agent's protocol supports:
+
+| Component | Target & Upstream Hook Scope | What It Does |
 | :--- | :--- | :--- |
-| `bin/imgskim` | Shared CLI | Creates private copies with `cwebp`, falling back to macOS `sips` JPEG or `ffmpeg` WebP. Originals stay intact. [Automatic cache cleanup](#cache-cleanup) is off by default. |
-| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` | Rewrites `view_image` path to a slim WebP copy. |
-| `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse` | Compresses image data returned by an authorized `Read`, preserving permission checks on the original path. |
-| `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse` | Compresses large Base64 MCP images via `updatedToolOutput`. Automatically uses `--no-resize` for `computer` tools to preserve click coordinates. |
-| `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | Blocks inline `fullPage` screenshots unless a disk path (`filePath`/`filename`) is passed. |
-| `hooks/agy/image_guard.py` | Antigravity `PreToolUse` | Sets `ImageOptions.MediaResolution` to `low` (or `medium` on detail keywords) when omitted; always respects explicit `medium`/`high`. |
+| `bin/imgskim` | Shared CLI (`lib/imgskim_core.py`) | Compresses single files or batches/directories into private copies (or `--output-dir`), with `--dry-run`, `--doctor`, `--cache-status`, `--cache-clean`, `--stats`, and `--init`/`--uninstall`. Originals stay intact. |
+| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` (`view_image`) | Rewrites normalized regular image paths inside `cwd` to slim WebP copies (`permissionDecision: "allow"` paired with `updatedInput`). Ignores remote URLs, `review_only`, out-of-`cwd` paths, and symlink escapes so the original tool handles authorization. |
+| `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse` (`Read`) | Compresses image data returned by an authorized `Read` without re-reading user files from disk. Checks MIME first and fast-skips small JPEG/WebP with trusted dimensions. |
+| `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse` (MCP) | Compresses Base64 MCP images via `updatedToolOutput` with bounded multi-image concurrency (preserving order & shared deadline). Uses `--no-resize` for `computer` tools to preserve click coordinates. |
+| `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | Blocks (or warns on) inline `fullPage` screenshots unless a disk path (`filePath`/`filename`) is passed. |
+| `hooks/agy/image_guard.py` | Antigravity `PreToolUse` (`read_file`/`view_file`) | Sets `ImageOptions.MediaResolution` to `low` (or `medium` on detail keywords) while preserving other `ImageOptions`, `.orig.` bypass, symlinks, and explicit `medium`/`high`. (AGY does not support PostToolUse image rewriting.) |
+
+## Encoder Support & Linux Fallback
+
+| Encoder | Output | Directly Supported Input Formats | Notes |
+| :--- | :--- | :--- | :--- |
+| `cwebp` (recommended) | `.webp` | PNG, JPEG, WebP, TIFF (build-dependent) | Install via `brew install webp` or `apt install webp`. On macOS, `sips` decodes TIFF when `cwebp` lacks TIFF support. |
+| `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Automatic macOS fallback when `cwebp` is absent, and pre-decoder for HEIC/GIF/BMP. |
+| `ffmpeg` (Linux/macOS fallback) | `.webp` | PNG, JPEG, WebP, GIF, BMP, TIFF | Invoked with `-nostdin -protocol_whitelist file` and explicit image demuxers after magic-byte header validation. |
+
+> **Linux**　`cwebp` handles PNG/JPEG/WebP directly. An `ffmpeg` build with WebP encoding can also handle GIF/BMP/TIFF. HEIC/HEIF on Linux without `sips` safely returns `reason: "unsupported_format"` without touching the original file.
 
 ## Quick Start
 
@@ -53,49 +65,115 @@ git clone https://github.com/HeZai/imgskim.git ~/app/imgskim
 ~/app/imgskim/scripts/install.sh
 ```
 
-3. **Enable hooks** by merging the snippets in [`examples/`](./examples/) into your agent configs (replace `/path/to/imgskim` with your actual clone path):
+`install.sh` checks Python 3.9+ and `PATH`, preserves existing files/symlinks, and supports `--dry-run`, `--uninstall`, and optional `--init codex|claude|agy|all`.
+
+3. **Enable hooks** — either preview and merge automatically (idempotent, creates a `.bak.*` backup, preserves existing user config):
+
+```bash
+imgskim --init all --dry-run
+imgskim --init all
+# To revert only imgskim hooks later:
+imgskim --uninstall all --dry-run
+```
+
+Or manually merge the snippets in [`examples/`](./examples/) (replace `/path/to/imgskim` with your clone path):
 
 - **Codex**: `~/.codex/hooks.json` ← [`examples/codex-hooks.json`](./examples/codex-hooks.json)
 - **Claude Code**: `~/.claude/settings.json` ← [`examples/claude-settings-hooks.json`](./examples/claude-settings-hooks.json)
 - **Antigravity**: `~/.gemini/config/hooks.json` ← [`examples/agy-hooks.json`](./examples/agy-hooks.json)
-- **Chrome DevTools MCP** (recommended alongside hooks): see [`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json) to capture `1280×720` WebP at the source.
+- **Chrome DevTools MCP** (recommended alongside hooks): [`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)
 
-Restart your agent session to pick up the new hooks.
+4. **Verify your environment:**
+
+```bash
+imgskim --doctor
+```
+
+## CLI Usage
+
+```bash
+# Single file (stdout prints output path; --json prints structured JSON)
+imgskim screenshot.png
+imgskim screenshot.png --json
+
+# Batch files or directories with preview or safe output directory
+imgskim ./screenshots --recursive --dry-run --json
+imgskim ./screenshots --output-dir ./slim-out
+
+# Diagnostics & cache management
+imgskim --doctor --json
+imgskim --cache-status
+imgskim --cache-clean --all --dry-run
+imgskim --cache-clean          # remove expired managed files only
+imgskim --cache-clean --all    # remove all managed skim-/mcp- files
+
+# Optional local aggregate savings stats (OFF by default; no paths, no images, no network)
+IMGSKIM_STATS=1 imgskim screenshot.png
+imgskim --stats
+imgskim --reset-stats --dry-run
+imgskim --reset-stats
+```
 
 ## Configuration & Bypass
 
-- **Bypass compression for a file:** include `.orig.` in the filename (e.g. `frame.orig.png`).
-- **Detail-preserving tier (`2048px, q85`):** automatically applied when the path matches `contact, sheet, grid, sprite, review, delivery, compare, diff`.
-- **Useful environment variables:**
+- **Per-file bypass:** include `.orig.` in the filename (e.g. `frame.orig.png`), including symlink targets.
+- **Temporary global bypass:** set `IMGSKIM_BYPASS=1`.
+- **Detail-preserving tier (`2048px, q85`):** matched by word boundaries on `contact, sheet, grid, sprite, review, delivery, compare, diff` (so `preview.png` does **not** falsely match `review`).
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `IMGSKIM_MAX_EDGE` / `IMGSKIM_QUALITY` | `1280` / `78` | Normal tier max edge & quality |
+| `IMGSKIM_MAX_EDGE` / `IMGSKIM_QUALITY` | `1280` / `78` | Normal tier max edge (`1..65536`) & quality (`0..100`) |
 | `IMGSKIM_DETAIL_MAX_EDGE` / `IMGSKIM_DETAIL_QUALITY` | `2048` / `85` | Detail/contact-sheet tier limits |
-| `IMGSKIM_EXTRA_KEYWORDS` | *(empty)* | Comma-separated extra path keywords for detail tier & AGY `medium` |
-| `IMGSKIM_MCP_MODE` | `shrink` | Set `offload` to replace each MCP image with a file path. Small images and images that cannot be compressed efficiently retain their original bytes. A write failure returns an error message |
-| `IMGSKIM_FULLPAGE_ACTION` | `block` | Set `warn` to add a hint about inline `fullPage` captures and leave permission decisions to the agent |
+| `IMGSKIM_DETAIL_KEYWORDS` | *(default list)* | Override detail tier keywords (comma-separated) |
+| `IMGSKIM_AGY_MEDIUM_KEYWORDS` | *(default list)* | Independent override for AGY `medium` keywords |
+| `IMGSKIM_EXTRA_KEYWORDS` | *(empty)* | Extra keywords added to both detail tier & AGY `medium` |
+| `IMGSKIM_BYPASS` | `0` | Set to `1` to temporarily bypass compression across CLI & hooks |
+| `IMGSKIM_MCP_MODE` | `shrink` | Set `offload` to save each MCP image to a private file (`0600`) |
+| `IMGSKIM_MCP_MIN_B64` | `180000` | Minimum Base64 length before shrinking MCP images |
+| `IMGSKIM_MCP_CONCURRENCY` | `4` | Max concurrent workers (`1..8`) for multi-image MCP responses |
+| `IMGSKIM_FULLPAGE_ACTION` | `block` | Set `warn` to add a hint instead of denying inline `fullPage` captures |
+| `IMGSKIM_BIN` | *(in-process)* | Optional override to force hooks to invoke an external `imgskim` binary |
+| `IMGSKIM_DEBUG` | `0` | Set to `1` (or pass `--debug`) for redacted diagnostics on `stderr` |
+| `IMGSKIM_STATS` | `0` | Set to `1` to record local aggregate byte-savings counters only |
 
-## Cache cleanup
+### Legacy Environment Variables (Backward Compatible)
 
-**Automatic cleanup is off by default.** The CLI and Codex store compressed copies alongside Claude MCP `offload` files in a private directory for the current user. The directory has mode `0700` and files have mode `0600`. Claude's inline conversions release their temporary files when the call finishes.
+The following legacy variables continue to work and are flagged by `imgskim --doctor`:
+
+| Legacy Variable | Replacement |
+| :--- | :--- |
+| `CLAUDE_MCP_IMG_MIN_B64` | `IMGSKIM_MCP_MIN_B64` |
+| `CLAUDE_MCP_IMG_MODE` | `IMGSKIM_MCP_MODE` |
+| `AGENT_FULLPAGE_ACTION` | `IMGSKIM_FULLPAGE_ACTION` |
+
+## Cache Cleanup
+
+**Automatic cleanup is off by default.** By default, `imgskim` stores private copies in a user-private cache root (`XDG_CACHE_HOME`, `~/Library/Caches`, or `~/.cache`, falling back to the system temp directory) under `imgskim-<UID>/` with directory mode `0700` and file mode `0600` (with safe non-POSIX degradation). Set `IMGSKIM_CACHE_DIR` to choose a custom parent directory.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `IMGSKIM_CACHE_CLEANUP` | `0` | Set to `1` to enable automatic cleanup |
-| `IMGSKIM_CACHE_TTL_HOURS` | `24` | Retention in whole hours. Zero, negative or invalid values disable cleanup. Setting a duration alone leaves cleanup off |
-| `IMGSKIM_CACHE_DIR` | System temporary directory | Parent directory for the private `imgskim-<UID>/` cache |
+| `IMGSKIM_CACHE_TTL_HOURS` | `24` | Retention in whole hours (`1..87600`). Invalid values stop cleanup unless overridden with `--ttl-hours`. |
+| `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | Max managed-file `stat()` checks per automatic pass (resumes via cursor) |
+| `IMGSKIM_CACHE_DIR` | User cache root | Custom parent directory for the private `imgskim-<UID>/` cache |
 
-To enable cleanup and keep files for 72 hours, set these variables in the environment that launches the CLI or agent.
+Automatic cleanup caps each call at `IMGSKIM_CACHE_SCAN_LIMIT` managed-file `stat()` checks and up to 50 expired managed (`skim-` / `mcp-`) regular-file removals, advancing a cursor so large directories continuously make forward progress (resuming from the saved offset still enumerates prior entries via `os.scandir` without calling `stat()`). Multi-image MCP offload runs cleanup at most once per batch. Originals, unrelated files, symlinks, and subdirectories are never touched.
+
+## Local Development, Linting & Pre-commit
 
 ```bash
-export IMGSKIM_CACHE_CLEANUP=1
-export IMGSKIM_CACHE_TTL_HOURS=72
+# Run full unit & 3-agent contract test suite
+python3 -m unittest discover -s tests -v
+
+# Lint and format check (covers extensionless bin/imgskim via pyproject.toml)
+ruff check . bin/imgskim
+ruff format --check . bin/imgskim
+
+# Optional: enable local pre-commit hooks
+pre-commit install
 ```
 
-Each cache lookup or MCP offload removes up to 50 expired files based on modification time. No background job runs. Cleanup only considers regular files matching imgskim's `skim-` and `mcp-` naming patterns inside the private directory. It skips the current input, symlinks and subdirectories.
-
-Previously returned paths may expire. The operating system may also clear its temporary directory independently. Save any images you need to keep elsewhere.
+See [docs/RELEASING.md](./docs/RELEASING.md) for the tag-triggered release workflow and recommended branch protection settings.
 
 ## License
 

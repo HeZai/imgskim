@@ -1,0 +1,22 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.2
+    hooks:
+      - id: ruff
+        types_or: [python]
+        files: '(^bin/imgskim$|\.py$)'
+      - id: ruff-format
+        types_or: [python]
+        files: '(^bin/imgskim$|\.py$)'
+  - repo: local
+    hooks:
+      - id: validate-json
+        name: Validate JSON files
+        entry: python3 -c "import json, sys; [json.load(open(p, encoding='utf-8')) for p in sys.argv[1:]]"
+        language: system
+        files: '\.json$'
+      - id: validate-install-sh
+        name: Validate install.sh syntax
+        entry: bash -n
+        language: system
+        files: '^scripts/install\.sh$'

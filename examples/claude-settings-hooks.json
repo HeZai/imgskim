@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
+            "command": "python3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
             "timeout": 5
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/claude/shrink_read_image.py\"",
+            "command": "python3 \"/path/to/imgskim/hooks/claude/shrink_read_image.py\"",
             "timeout": 20
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/claude/shrink_mcp_image.py\"",
+            "command": "python3 \"/path/to/imgskim/hooks/claude/shrink_mcp_image.py\"",
             "timeout": 20
           }
         ]
