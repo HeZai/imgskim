@@ -103,12 +103,14 @@ imgskim ./screenshots --output-dir ./slim-out
 # 诊断与缓存管理
 imgskim --doctor --json
 imgskim --cache-status
+imgskim --cache-clean --all --dry-run  # 只预览文件数量和可释放字节数
 imgskim --cache-clean          # 仅清理过期的受管缓存文件
 imgskim --cache-clean --all    # 清理全部受管的 skim-/mcp- 缓存文件
 
 # 可选本地聚合节省统计（默认关闭；不记录路径、图像，无任何外传）
 IMGSKIM_STATS=1 imgskim screenshot.png
 imgskim --stats
+imgskim --reset-stats --dry-run  # 只检查是否有可重置的统计文件
 imgskim --reset-stats
 ```
 
@@ -151,7 +153,7 @@ imgskim --reset-stats
 | 环境变量 | 默认值 | 作用 |
 | :--- | :--- | :--- |
 | `IMGSKIM_CACHE_CLEANUP` | `0` | 设为 `1` 启用自动清理 |
-| `IMGSKIM_CACHE_TTL_HOURS` | `24` | 保留小时数（正整数） |
+| `IMGSKIM_CACHE_TTL_HOURS` | `24` | 保留小时数（整数 `1..87600`）。无效值会停止自动清理，手动清理时报错，可用 `--ttl-hours` 显式覆盖。 |
 | `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | 单次自动清理对受管文件执行 `stat()` 检查的上限（通过游标跨次续扫） |
 | `IMGSKIM_CACHE_DIR` | 用户私有缓存根目录 | 自定义缓存父目录，实际目录为其下的 `imgskim-<UID>/` |
 

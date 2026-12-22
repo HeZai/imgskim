@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from imgskim_common import EXT_BY_MIME, MIN_BYTES_RANGE, cleanup_cache, env_int, private_cache  # noqa: E402
+from imgskim_common import EXT_BY_MIME, MIN_BYTES_RANGE, cleanup_cache, env_int, is_env_bypassed, private_cache  # noqa: E402
 from imgskim_hook import HOOK_SECONDS, shrink_bytes  # noqa: E402
 
 MIN_B64_LEN = env_int(
@@ -66,7 +66,7 @@ def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cac
     if not known_mime and MODE != "offload":
         return block
 
-    shrink = known_mime and len(b64) > MIN_B64_LEN
+    shrink = known_mime and len(b64) > MIN_B64_LEN and not is_env_bypassed()
     if not shrink and MODE != "offload":
         return block
     try:

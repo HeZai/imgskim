@@ -305,8 +305,9 @@ def _select_encoder(ext, img_format):
 def _prepare_output_dir(output_dir):
     """校验并创建 --output-dir，拒绝软链接目录或非目录路径。"""
     out_dir = Path(output_dir).expanduser().absolute()
-    if out_dir.is_symlink():
-        raise PermissionError(f"输出目录不能为软链接：{out_dir}")
+    for part in (*reversed(out_dir.parents), out_dir):
+        if part.is_symlink():
+            raise PermissionError(f"输出路径不能经过软链接：{part}")
     out_dir.mkdir(parents=True, exist_ok=True)
     if out_dir.is_symlink() or not out_dir.is_dir():
         raise PermissionError(f"无效的输出目录：{out_dir}")
@@ -369,6 +370,8 @@ def slim_image(
     output_dir=None,
     cache_dir=None,
     skip_cleanup=False,
+    protected_paths=(),
+    track_stats=True,
 ):
     """压缩单张图片到私有缓存或指定安全输出目录，原文件零改动。"""
     validate_int_range(max_edge, "max_edge", min_value=MAX_EDGE_RANGE[0], max_value=MAX_EDGE_RANGE[1])
@@ -383,7 +386,7 @@ def slim_image(
     def unchanged(reason, **extra):
         res = {"changed": False, "path": in_path, "mime": mime, "reason": reason, **original, **extra}
         debug_log("slim_unchanged", path=in_path, reason=reason)
-        if not dry_run:
+        if not dry_run and track_stats:
             record_stats(res)
         return res
 
@@ -393,14 +396,14 @@ def slim_image(
         return unchanged("not_image")
     if is_env_bypassed():
         return unchanged("env_bypass")
-    if bypass(in_path):
+    if bypass(in_path, real_path=real_in):
         return unchanged("orig_bypass")
 
     img_format = detect_image_format(real_in)
     if img_format is None:
         return unchanged("invalid_image")
 
-    tier, default_edge, default_quality = image_limits(in_path)
+    tier, default_edge, default_quality = image_limits(in_path, real_path=real_in)
     if max_edge is None:
         max_edge = default_edge
     if quality is None:
@@ -461,7 +464,7 @@ def slim_image(
         else:
             cache = private_cache(cache_dir=cache_dir)
             if not skip_cleanup:
-                cleanup_cache(cache, st)
+                cleanup_cache(cache, st, protected_paths=protected_paths)
             out_path = cache / f"skim-{digest}{out_ext}"
             if out_path.is_symlink():
                 return unchanged("unsafe_cache")
@@ -520,7 +523,8 @@ def slim_image(
         "tier": tier,
     }
     debug_log("slim_changed", path=in_path, encoder=encoder[0], orig_bytes=st.st_size, new_bytes=new_bytes)
-    record_stats(res)
+    if track_stats:
+        record_stats(res)
     return res
 
 
@@ -574,9 +578,40 @@ def batch_slim_images(
             dry_run=dry_run,
             output_dir=output_dir,
             skip_cleanup=(idx > 0),
+            protected_paths=files,
         )
         results.append(res)
     return results
+
+
+def _ffmpeg_can_encode_webp(executable):
+    """仅在自检时通过管道试编码一帧 2×2 RGB 图，不读写用户文件。"""
+    cmd = [
+        executable,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        "2x2",
+        "-i",
+        "pipe:0",
+        "-quality",
+        "78",
+        "-frames:v",
+        "1",
+        "-f",
+        "webp",
+        "pipe:1",
+    ]
+    try:
+        output = subprocess.check_output(cmd, input=bytes(12), stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return output[:4] == b"RIFF" and output[8:12] == b"WEBP"
 
 
 def run_doctor(repo_root=None):
@@ -588,14 +623,15 @@ def run_doctor(repo_root=None):
     cwebp = find_cwebp()
     sips = find_sips()
     ffmpeg = find_ffmpeg()
+    ffmpeg_ok = bool(ffmpeg) and _ffmpeg_can_encode_webp(ffmpeg)
 
     encoders = {
         "cwebp": {"available": bool(cwebp), "path": cwebp, "formats": sorted(CWEBP_DIRECT_EXTS)},
         "sips": {"available": bool(sips), "path": sips, "formats": sorted(MIME_BY_EXT.keys())},
         "ffmpeg": {
-            "available": bool(ffmpeg),
+            "available": ffmpeg_ok,
             "path": ffmpeg,
-            "formats": [f".{k}" for k in sorted(FFMPEG_DEMUXER_BY_FORMAT.keys())],
+            "formats": [f".{k}" for k in sorted(FFMPEG_DEMUXER_BY_FORMAT)] if ffmpeg_ok else [],
         },
     }
 
@@ -603,23 +639,27 @@ def run_doctor(repo_root=None):
     warnings = []
     if not py_ok:
         warnings.append("Python 版本低于 3.9 / Python version is below 3.9")
-    if not (cwebp or sips or ffmpeg):
+    has_encoder = any(info["available"] for info in encoders.values())
+    if ffmpeg and not ffmpeg_ok:
+        warnings.append("FFmpeg 未通过 WebP 试编码，请检查构建选项")
+    if not has_encoder:
         warnings.append("未找到可用编码器（cwebp/sips/ffmpeg） / No encoder found (cwebp/sips/ffmpeg)")
-    elif not cwebp and not sips and ffmpeg:
+    elif not cwebp and not sips:
         warnings.append(
             "仅检测到 ffmpeg：HEIC/HEIF 在 Linux 上不受支持，建议安装 cwebp / Only ffmpeg detected; install cwebp"
         )
     if cache_info.get("unsafe"):
-        warnings.append("缓存目录权限或属主不安全 / Cache directory permissions or ownership are unsafe")
+        warnings.append("缓存目录类型、权限或属主不安全")
 
     env_issues = []
+    if cache_info.get("ttl_error"):
+        env_issues.append(cache_info["ttl_error"])
     int_checks = (
         ("IMGSKIM_MAX_EDGE", MAX_EDGE_RANGE),
         ("IMGSKIM_DETAIL_MAX_EDGE", MAX_EDGE_RANGE),
         ("IMGSKIM_QUALITY", QUALITY_RANGE),
         ("IMGSKIM_DETAIL_QUALITY", QUALITY_RANGE),
         ("IMGSKIM_MCP_MIN_B64", MIN_BYTES_RANGE),
-        ("IMGSKIM_CACHE_TTL_HOURS", (1, 87600)),
     )
     for var, (low, high) in int_checks:
         raw = os.environ.get(var)
@@ -645,14 +685,17 @@ def run_doctor(repo_root=None):
         "hooks/agy/image_guard.py",
     ]
     hook_checks = {}
+    hooks_ok = True
     for rel in hooks:
         full = root / rel
-        hook_checks[rel] = {
-            "exists": full.is_file(),
-            "executable": os.access(full, os.X_OK) if full.is_file() else False,
-        }
+        exists = full.is_file()
+        executable = exists and os.access(full, os.X_OK)
+        hook_checks[rel] = {"exists": exists, "executable": executable}
+        if not executable:
+            hooks_ok = False
+            warnings.append(f"脚本{'不可执行' if exists else '缺失'}：{rel}")
 
-    ok = py_ok and bool(cwebp or sips or ffmpeg) and not cache_info.get("unsafe") and not env_issues
+    ok = py_ok and has_encoder and hooks_ok and not cache_info.get("unsafe") and not env_issues
     return {
         "ok": ok,
         "version": VERSION,

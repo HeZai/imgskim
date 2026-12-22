@@ -103,12 +103,14 @@ imgskim ./screenshots --output-dir ./slim-out
 # Diagnostics & cache management
 imgskim --doctor --json
 imgskim --cache-status
+imgskim --cache-clean --all --dry-run
 imgskim --cache-clean          # remove expired managed files only
 imgskim --cache-clean --all    # remove all managed skim-/mcp- files
 
 # Optional local aggregate savings stats (OFF by default; no paths, no images, no network)
 IMGSKIM_STATS=1 imgskim screenshot.png
 imgskim --stats
+imgskim --reset-stats --dry-run
 imgskim --reset-stats
 ```
 
@@ -151,7 +153,7 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `IMGSKIM_CACHE_CLEANUP` | `0` | Set to `1` to enable automatic cleanup |
-| `IMGSKIM_CACHE_TTL_HOURS` | `24` | Retention in whole hours (`>= 1`) |
+| `IMGSKIM_CACHE_TTL_HOURS` | `24` | Retention in whole hours (`1..87600`). Invalid values stop cleanup unless overridden with `--ttl-hours`. |
 | `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | Max managed-file `stat()` checks per automatic pass (resumes via cursor) |
 | `IMGSKIM_CACHE_DIR` | User cache root | Custom parent directory for the private `imgskim-<UID>/` cache |
 

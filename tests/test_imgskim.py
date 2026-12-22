@@ -177,7 +177,15 @@ class ImgskimTests(unittest.TestCase):
         with patch.dict(slim.__globals__, find_sips=lambda: None):
             for _ in range(2):
                 result = slim(str(path))
-                self.assertTrue(result["changed"])
+                if not result["changed"]:
+                    # 同一份 TIFF 在不同构建的 cwebp 上可能表现不同，失败时保留编码器诊断。
+                    probe = subprocess.run(
+                        [API["find_cwebp"](), "-quiet", str(path), "-o", os.devnull],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.fail(f"TIFF 转码失败 {result}，直接运行 cwebp 返回 {probe.returncode} {probe.stderr}")
                 self.assertEqual(tuple(result["orig_dims"]), (1600, 200))
                 self.assertEqual(tuple(result["new_dims"]), (1280, 160))
             self.assertEqual(tuple(slim(str(path), no_resize=True)["new_dims"]), (1600, 200))

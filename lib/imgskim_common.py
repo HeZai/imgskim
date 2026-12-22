@@ -39,6 +39,7 @@ ENCODE_SECONDS = 15
 MAX_EDGE_RANGE = (1, 65536)
 QUALITY_RANGE = (0, 100)
 MIN_BYTES_RANGE = (0, 1024 * 1024 * 1024)
+CACHE_TTL_RANGE = (1, 87600)
 SCAN_LIMIT_DEFAULT = 256
 REMOVE_LIMIT_DEFAULT = 50
 
@@ -122,9 +123,9 @@ def validate_int_range(value, name, *, min_value=None, max_value=None):
     return value
 
 
-def image_paths(path):
+def image_paths(path, *, real_path=None):
     """同时返回规范绝对路径与解析软链接后的真实路径（小写）。"""
-    return os.path.abspath(path).lower(), os.path.realpath(path).lower()
+    return os.path.abspath(path).lower(), (real_path or os.path.realpath(path)).lower()
 
 
 def is_env_bypassed():
@@ -132,11 +133,11 @@ def is_env_bypassed():
     return is_truthy_env("IMGSKIM_BYPASS")
 
 
-def bypass(path):
+def bypass(path, *, real_path=None):
     """判断路径是否命中 .orig. 旁路规则或临时环境变量旁路。"""
     if is_env_bypassed():
         return True
-    return any(".orig." in os.path.basename(p) for p in image_paths(path))
+    return any(".orig." in os.path.basename(p) for p in image_paths(path, real_path=real_path))
 
 
 def parse_keywords(raw):
@@ -161,19 +162,19 @@ def _keyword_pattern(keyword):
     return re.compile(prefix + re.escape(keyword) + suffix)
 
 
-def matches_keywords(path, keywords):
+def matches_keywords(path, keywords, *, real_path=None):
     """按词边界同时检查原路径与软链接目标路径，降低子串误匹配。"""
     if not keywords:
         return False
-    paths = image_paths(path)
+    paths = image_paths(path, real_path=real_path)
     patterns = [_keyword_pattern(k) for k in keywords if k]
     return any(pat.search(p) for p in paths for pat in patterns)
 
 
-def image_limits(path):
+def image_limits(path, *, real_path=None):
     """根据路径关键词返回档位（detail/normal）、最大长边与编码质量。"""
     keywords = resolve_keywords("IMGSKIM_DETAIL_KEYWORDS", DEFAULT_DETAIL_KEYWORDS)
-    if matches_keywords(path, keywords):
+    if matches_keywords(path, keywords, real_path=real_path):
         return (
             "detail",
             env_int("IMGSKIM_DETAIL_MAX_EDGE", 2048, min_value=MAX_EDGE_RANGE[0], max_value=MAX_EDGE_RANGE[1]),
@@ -226,6 +227,13 @@ def cache_dir_path():
     return root / f"imgskim-{_user_tag()}"
 
 
+def _check_private_dir(target, purpose):
+    """只检查已有目录，不跟随软链接，也不创建或更改目录。"""
+    st = target.lstat()
+    if not stat.S_ISDIR(st.st_mode) or (_is_posix() and (st.st_uid != os.getuid() or st.st_mode & 0o077)):
+        raise PermissionError(f"不安全的{purpose}目录：{target}")
+
+
 def private_cache(cache_dir=None):
     """创建并校验用户私有缓存目录，POSIX 下严格校验目录类型、属主与 0700 权限。"""
     # 自定义位置也只作为父目录，不改变已有目录的权限或接管其中的文件。
@@ -234,12 +242,7 @@ def private_cache(cache_dir=None):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     cache = root / f"imgskim-{_user_tag()}"
     cache.mkdir(mode=0o700, exist_ok=True)
-    st = cache.lstat()
-    if not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(f"不安全的缓存目录：{cache}")
-    if _is_posix():
-        if st.st_uid != os.getuid() or (st.st_mode & 0o077):
-            raise PermissionError(f"不安全的缓存目录：{cache}")
+    _check_private_dir(cache, "缓存")
     return cache
 
 
@@ -280,7 +283,20 @@ def _write_cleanup_cursor(cache, offset):
         pass
 
 
-def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_DEFAULT):
+def _cache_ttl_hours(override=None):
+    """仅在未配置时使用默认值，避免无效配置意外缩短保留期。"""
+    name = "IMGSKIM_CACHE_TTL_HOURS"
+    if override is None:
+        try:
+            override = int(os.environ.get(name, "24"))
+        except ValueError as exc:
+            raise ValueError(f"{name} 必须为整数") from exc
+    else:
+        name = "--ttl-hours"
+    return validate_int_range(override, name, min_value=CACHE_TTL_RANGE[0], max_value=CACHE_TTL_RANGE[1])
+
+
+def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_remove=REMOVE_LIMIT_DEFAULT):
     """按需清理过期缓存文件：限制单次 stat() 预算与删除上限，并通过游标保证跨次持续推进。
 
     注意：由于 os.scandir 无法按偏移量随机 seek，跳过 offset 项时仍需枚举前缀目录项（不调用 stat）；
@@ -289,12 +305,22 @@ def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_
     if not is_truthy_env("IMGSKIM_CACHE_CLEANUP"):
         return 0
     try:
-        hours = int(os.environ.get("IMGSKIM_CACHE_TTL_HOURS", "24"))
-        if hours <= 0:
-            return 0
-        cutoff = time.time() - hours * 3600
-    except (ValueError, OverflowError):
+        cutoff = time.time() - _cache_ttl_hours() * 3600
+    except ValueError:
         return 0
+
+    # 按文件身份保护整批输入，包括通过硬链接或软链接引用的缓存图片。
+    protected = set()
+    if source is not None:
+        protected.add((source.st_dev, source.st_ino))
+    for path in protected_paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return 0
+        protected.add((st.st_dev, st.st_ino))
 
     stat_limit = (
         max_scan
@@ -320,7 +346,7 @@ def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_
                 try:
                     st = entry.stat(follow_symlinks=False)
                     if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
-                        if source is None or not os.path.samestat(st, source):
+                        if (st.st_dev, st.st_ino) not in protected:
                             os.unlink(entry.path)
                             removed += 1
                 except OSError:
@@ -341,15 +367,10 @@ def cleanup_cache(cache, source=None, *, max_scan=None, max_remove=REMOVE_LIMIT_
 def cache_status(cache=None):
     """统计私有缓存目录中的受管文件数量、体积与过期情况，不修改任何文件。"""
     target = Path(cache) if cache is not None else cache_dir_path()
-    auto_cleanup = is_truthy_env("IMGSKIM_CACHE_CLEANUP")
-    ttl_hours = env_int("IMGSKIM_CACHE_TTL_HOURS", 24, min_value=1, max_value=87600)
-    cutoff = time.time() - ttl_hours * 3600
-
     info = {
         "dir": str(target),
         "exists": False,
-        "auto_cleanup": auto_cleanup,
-        "ttl_hours": ttl_hours,
+        "auto_cleanup": is_truthy_env("IMGSKIM_CACHE_CLEANUP"),
         "managed_files": 0,
         "managed_bytes": 0,
         "expired_files": 0,
@@ -357,12 +378,13 @@ def cache_status(cache=None):
         "other_entries": 0,
     }
     try:
-        st = target.lstat()
-        if not stat.S_ISDIR(st.st_mode):
-            return info
-        if _is_posix() and (st.st_uid != os.getuid() or (st.st_mode & 0o077)):
-            info["unsafe"] = True
-            return info
+        info["ttl_hours"] = _cache_ttl_hours()
+        cutoff = time.time() - info["ttl_hours"] * 3600
+    except ValueError as exc:
+        info.update(ttl_hours=None, ttl_error=str(exc), auto_cleanup=False)
+        cutoff = None
+    try:
+        _check_private_dir(target, "缓存")
         info["exists"] = True
         with os.scandir(target) as entries:
             for entry in entries:
@@ -375,17 +397,19 @@ def cache_status(cache=None):
                 if stat.S_ISREG(est.st_mode) and _is_managed_cache_name(entry.name):
                     info["managed_files"] += 1
                     info["managed_bytes"] += est.st_size
-                    if est.st_mtime < cutoff:
+                    if cutoff is not None and est.st_mtime < cutoff:
                         info["expired_files"] += 1
                         info["expired_bytes"] += est.st_size
                 else:
                     info["other_entries"] += 1
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        info.update(exists=True, unsafe=True)
     return info
 
 
-def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None):
+def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run=False):
     """显式安全清理私有缓存中的受管文件，绝不触碰原图、无关文件、软链接或子目录。"""
     target = Path(cache) if cache is not None else cache_dir_path()
     result = {
@@ -395,20 +419,13 @@ def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None):
         "remaining_files": 0,
         "all_files": bool(all_files),
     }
-    if not target.exists() and not target.is_symlink():
+    if dry_run:
+        result.update(dry_run=True, would_remove_files=0, would_free_bytes=0)
+    cutoff = time.time() - _cache_ttl_hours(ttl_hours) * 3600
+    try:
+        _check_private_dir(target, "缓存")
+    except FileNotFoundError:
         return result
-    st = target.lstat()
-    if not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(f"不安全的缓存目录：{target}")
-    if _is_posix() and (st.st_uid != os.getuid() or (st.st_mode & 0o077)):
-        raise PermissionError(f"不安全的缓存目录：{target}")
-
-    hours = (
-        validate_int_range(ttl_hours, "ttl_hours", min_value=1, max_value=87600)
-        if ttl_hours is not None
-        else env_int("IMGSKIM_CACHE_TTL_HOURS", 24, min_value=1, max_value=87600)
-    )
-    cutoff = time.time() - hours * 3600
 
     with os.scandir(target) as entries:
         for entry in entries:
@@ -419,14 +436,19 @@ def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None):
                 if not stat.S_ISREG(est.st_mode):
                     continue
                 if all_files or est.st_mtime < cutoff:
-                    os.unlink(entry.path)
-                    result["removed_files"] += 1
-                    result["freed_bytes"] += est.st_size
-                else:
-                    result["remaining_files"] += 1
+                    if dry_run:
+                        result["would_remove_files"] += 1
+                        result["would_free_bytes"] += est.st_size
+                    else:
+                        os.unlink(entry.path)
+                        result["removed_files"] += 1
+                        result["freed_bytes"] += est.st_size
+                        continue
+                result["remaining_files"] += 1
             except OSError:
                 continue
-    _write_cleanup_cursor(target, 0)
+    if not dry_run:
+        _write_cleanup_cursor(target, 0)
     return result
 
 
@@ -462,11 +484,7 @@ def private_stats_dir():
         return private_cache()
     target = Path(configured).expanduser().absolute()
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = target.lstat()
-    if not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(f"不安全的统计目录：{target}")
-    if _is_posix() and (st.st_uid != os.getuid() or (st.st_mode & 0o077)):
-        raise PermissionError(f"不安全的统计目录：{target}")
+    _check_private_dir(target, "统计")
     return target
 
 
@@ -475,6 +493,7 @@ def read_stats(cache=None):
     data = _empty_stats()
     target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
+        _check_private_dir(target.parent, "统计")
         st = target.lstat()
         if not stat.S_ISREG(st.st_mode):
             return data
@@ -550,13 +569,15 @@ def record_stats(result, cache=None):
         pass
 
 
-def reset_stats(cache=None):
-    """重置本地聚合统计文件。"""
+def reset_stats(cache=None, *, dry_run=False):
+    """返回是否有可重置的统计文件，预览时不执行删除。"""
     target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
-        if target.is_file() and not target.is_symlink():
+        _check_private_dir(target.parent, "统计")
+        if not stat.S_ISREG(target.lstat().st_mode):
+            return False
+        if not dry_run:
             target.unlink()
-            return True
-    except OSError:
-        pass
-    return False
+        return True
+    except FileNotFoundError:
+        return False

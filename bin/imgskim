@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from imgskim_common import (  # noqa: E402
+    CACHE_TTL_RANGE,
     MAX_EDGE_RANGE,
     MIN_BYTES_RANGE,
     QUALITY_RANGE,
@@ -66,7 +67,9 @@ def _print_doctor_human(report):
     py = report["python"]
     print(f"  Python: {py['version']} ({'ok' if py['ok'] else 'need >= 3.9'})")
     for name, info in report["encoders"].items():
-        state = info["path"] if info["available"] else "not found / 未安装"
+        state = info["path"] or "not found / 未安装"
+        if info["path"] and not info["available"]:
+            state += "（不可用）"
         print(f"  Encoder {name}: {state}")
     cache = report["cache"]
     print(
@@ -91,7 +94,12 @@ def _print_doctor_human(report):
 def _print_cache_status_human(info):
     print(f"Cache dir / 缓存目录: {info['dir']}")
     print(f"  Exists / 已存在: {info['exists']}")
-    print(f"  Auto cleanup / 自动清理: {'on' if info['auto_cleanup'] else 'off'} (TTL={info['ttl_hours']}h)")
+    if info.get("unsafe"):
+        print("  缓存目录不安全，已停止扫描")
+    if info.get("ttl_error"):
+        print(f"  已停用自动清理，{info['ttl_error']}")
+    else:
+        print(f"  Auto cleanup / 自动清理: {'on' if info['auto_cleanup'] else 'off'} (TTL={info['ttl_hours']}h)")
     print(f"  Managed files / 受管文件: {info['managed_files']} ({info['managed_bytes']} bytes)")
     print(f"  Expired files / 过期文件: {info['expired_files']} ({info['expired_bytes']} bytes)")
     print(f"  Other entries / 其他条目（不会触碰）: {info['other_entries']}")
@@ -143,7 +151,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--ttl-hours",
-        type=_ranged_int(1, 87600),
+        type=_ranged_int(*CACHE_TTL_RANGE),
         default=None,
         help="With --cache-clean, override retention hours",
     )
@@ -182,16 +190,18 @@ def main(argv=None):
             print(json.dumps(info, ensure_ascii=False))
         else:
             _print_cache_status_human(info)
-        return 0
+        return 1 if info.get("ttl_error") or info.get("unsafe") else 0
 
     if args.cache_clean:
         try:
-            res = clean_cache_explicit(all_files=args.clean_all, ttl_hours=args.ttl_hours)
-        except PermissionError as exc:
+            res = clean_cache_explicit(all_files=args.clean_all, ttl_hours=args.ttl_hours, dry_run=args.dry_run)
+        except (OSError, ValueError) as exc:
             print(f"Error / 错误: {exc}", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
+        elif args.dry_run:
+            print(f"[dry-run] 预计清理 {res['would_remove_files']} 个文件，释放 {res['would_free_bytes']} 字节")
         else:
             print(
                 f"Removed / 已清理: {res['removed_files']} files ({res['freed_bytes']} bytes), "
@@ -200,9 +210,16 @@ def main(argv=None):
         return 0
 
     if args.reset_stats:
-        removed = reset_stats()
+        try:
+            removed = reset_stats(dry_run=args.dry_run)
+        except OSError as exc:
+            print(f"Error / 错误: {exc}", file=sys.stderr)
+            return 1
         if args.json:
-            print(json.dumps({"reset": removed}, ensure_ascii=False))
+            result = {"reset": False, "dry_run": True, "would_reset": removed} if args.dry_run else {"reset": removed}
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.dry_run:
+            print("[dry-run] 将重置统计" if removed else "[dry-run] 暂无统计文件")
         else:
             print("Stats reset / 统计已重置" if removed else "No stats file / 暂无统计文件")
         return 0

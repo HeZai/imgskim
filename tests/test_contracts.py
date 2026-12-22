@@ -1,6 +1,8 @@
 """三端版本化契约测试与 10 组功能/安全/性能/安装回归测试。"""
 
 import base64
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -32,14 +34,17 @@ FIXTURES = ROOT / "tests/fixtures/contracts/v1"
 HAS_WEBP = bool(imgskim_core.find_cwebp())
 
 
-def make_png(width=1600, height=180):
+def make_png(width=1600, height=180, compression=0):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     pixels = (b"\0" + b"\x10\x80\xf0" * width) * height
     return (
-        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b"")
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(pixels, compression))
+        + chunk(b"IEND", b"")
     )
 
 
@@ -170,9 +175,6 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertFalse(self.cache_dir.exists())
 
     def test_codex_tool_target_is_remote_skips_before_path_or_transcode(self):
-        import importlib.util
-        import io
-
         spec = importlib.util.spec_from_file_location("shrink_view_image", str(CODEX))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -194,6 +196,37 @@ class ContractAndRegressionTests(unittest.TestCase):
 
             proc = invoke_script(CODEX, payload=payload)
             self.assertEqual(proc.stdout, "")
+        self.assertFalse(self.cache_dir.exists())
+
+    def test_codex_transcodes_checked_target_even_if_alias_changes(self):
+        spec = importlib.util.spec_from_file_location("shrink_view_image", str(CODEX))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        alias = self.cwd / "grid.png"
+        alias.symlink_to(self.local_png)
+        outside = self.root / "outside.png"
+        outside.write_bytes(b"outside")
+        payload = {"cwd": str(self.cwd), "tool_input": {"path": alias.name}}
+
+        def transcode(path, **options):
+            alias.unlink()
+            alias.symlink_to(outside)
+            self.assertEqual(Path(path).read_bytes(), self.png_bytes)
+            self.assertEqual((options["max_edge"], options["quality"]), (2048, 85))
+
+        with patch.object(mod, "run_imgskim", side_effect=transcode) as run:
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                mod.main()
+            run.assert_called_once()
+
+    def test_codex_skips_invalid_paths_and_redacts_uris(self):
+        for target in ("https://example.test/a.png?token=secret", "data:image/png;base64,secret", "bad\0name.png"):
+            with self.subTest(target=target):
+                payload = {"cwd": str(self.cwd), "tool_input": {"path": target}}
+                proc = invoke_script(CODEX, payload=payload, IMGSKIM_DEBUG="1")
+                self.assertEqual(proc.stdout, "")
+                self.assertNotIn("secret", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
         self.assertFalse(self.cache_dir.exists())
 
     # --- Group 3: AGY shared rules, keyword boundary, preview != review ---
@@ -379,9 +412,83 @@ class ContractAndRegressionTests(unittest.TestCase):
             cache = imgskim_common.private_cache()
             self.assertTrue(str(cache).startswith(str(self.root / "xdg")))
 
-    def test_mcp_offload_runs_cleanup_once_per_batch(self):
-        import importlib.util
+    def test_cleanup_and_stats_previews_do_not_modify_files(self):
+        cache = imgskim_common.private_cache()
+        image = cache / f"mcp-{'a' * 32}.png"
+        image.write_bytes(self.png_bytes)
+        stats = cache / "stats.json"
+        stats.write_text('{"total_runs": 4}')
+        cursor = cache / ".cleanup-cursor"
+        cursor.write_text("7")
+        for action in (("--cache-clean", "--all"), ("--reset-stats",)):
+            with self.subTest(action=action):
+                result = json.loads(invoke_script(CLI, *action, "--dry-run", "--json").stdout)
+                self.assertEqual(image.read_bytes(), self.png_bytes)
+                self.assertEqual(stats.read_text(), '{"total_runs": 4}')
+                self.assertEqual(cursor.read_text(), "7")
+                self.assertTrue(result["dry_run"])
+                if action[0] == "--cache-clean":
+                    self.assertEqual(result["would_remove_files"], 1)
+                    self.assertEqual(result["removed_files"], 0)
+                else:
+                    self.assertTrue(result["would_reset"])
+                    self.assertFalse(result["reset"])
+        self.assertTrue(json.loads(invoke_script(CLI, "--reset-stats", "--json").stdout)["reset"])
+        self.assertFalse(stats.exists())
 
+    def test_stats_reject_unsafe_directory_without_reading_or_deleting(self):
+        directory = imgskim_common.stats_dir_path()
+        directory.parent.mkdir()
+        directory.symlink_to(self.cwd, target_is_directory=True)
+        self.cwd.chmod(0o755)
+        stats = self.cwd / "stats.json"
+        stats.write_text('{"total_runs": 99}')
+        for target in (directory, self.cwd):
+            with self.subTest(target=target), patch.dict(os.environ, IMGSKIM_STATS_DIR=str(target)):
+                self.assertEqual(imgskim_common.read_stats()["total_runs"], 0)
+                proc = invoke_script(CLI, "--reset-stats", check=False)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(stats.read_text(), '{"total_runs": 99}')
+
+    def test_invalid_ttl_never_shortens_retention(self):
+        cache = imgskim_common.private_cache()
+        image = cache / f"skim-{'b' * 16}.webp"
+        image.write_bytes(b"old")
+        stamp = time.time() - 48 * 3600
+        os.utime(image, (stamp, stamp))
+        for ttl in ("100000", "0", "invalid", ""):
+            with self.subTest(ttl=ttl), patch.dict(os.environ, IMGSKIM_CACHE_TTL_HOURS=ttl, IMGSKIM_CACHE_CLEANUP="1"):
+                self.assertEqual(imgskim_common.cleanup_cache(cache), 0)
+                info = imgskim_common.cache_status()
+                self.assertIsNone(info["ttl_hours"])
+                self.assertEqual(info["expired_files"], 0)
+                self.assertIn("IMGSKIM_CACHE_TTL_HOURS", info["ttl_error"])
+                proc = invoke_script(CLI, "--cache-clean", check=False)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("IMGSKIM_CACHE_TTL_HOURS", proc.stderr)
+                self.assertTrue(image.exists())
+        invoke_script(CLI, "--cache-clean", "--ttl-hours", "24", IMGSKIM_CACHE_TTL_HOURS="invalid")
+        self.assertFalse(image.exists())
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_batch_cleanup_preserves_all_inputs_including_aliases(self):
+        cache = imgskim_common.private_cache()
+        pending = cache / f"mcp-{'b' * 32}.png"
+        linked = cache / f"mcp-{'c' * 32}.png"
+        expired = cache / f"mcp-{'d' * 32}.png"
+        stamp = time.time() - 48 * 3600
+        for file in (pending, linked, expired):
+            file.write_bytes(self.png_bytes)
+            os.utime(file, (stamp, stamp))
+        alias = self.cwd / "latest.png"
+        alias.symlink_to(linked)
+        proc = invoke_script(CLI, self.local_png, pending, alias, "--json", IMGSKIM_CACHE_CLEANUP="1")
+        self.assertTrue(all(res["changed"] for res in json.loads(proc.stdout)["results"]))
+        self.assertEqual(pending.read_bytes(), self.png_bytes)
+        self.assertEqual(linked.read_bytes(), self.png_bytes)
+        self.assertFalse(expired.exists())
+
+    def test_mcp_offload_runs_cleanup_once_per_batch(self):
         spec = importlib.util.spec_from_file_location("shrink_mcp_image", str(MCP))
         mod = importlib.util.module_from_spec(spec)
         with patch.dict(os.environ, IMGSKIM_MCP_MODE="offload", IMGSKIM_BIN="/usr/bin/false"):
@@ -393,6 +500,20 @@ class ContractAndRegressionTests(unittest.TestCase):
             with patch.object(mod, "cleanup_cache") as mock_clean:
                 mod.process_blocks(blocks, False, time.monotonic() + 10)
                 self.assertEqual(mock_clean.call_count, 1)
+
+    def test_mcp_bypass_prevents_external_encoding_and_keeps_offload(self):
+        encoder = self.root / "encoder"
+        encoder.write_text('#!/bin/sh\ntouch "$HOME/encoder-called"\nexit 1\n')
+        encoder.chmod(0o700)
+        block = {"type": "image", "data": b64(self.png_bytes), "mimeType": "image/png"}
+        payload = {"tool_response": [block]}
+        with patch.dict(os.environ, IMGSKIM_BIN=str(encoder), IMGSKIM_BYPASS="1"):
+            self.assertEqual(invoke_script(MCP, payload=payload).stdout, "")
+            proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload")
+        self.assertFalse((Path.home() / "encoder-called").exists())
+        self.assertIn("图片已保存", proc.stdout)
+        saved = next(imgskim_common.cache_dir_path().glob("mcp-*.png"))
+        self.assertEqual(saved.read_bytes(), self.png_bytes)
 
     # --- Group 7: Installer, examples without hardcoded /usr/bin/python3, init/uninstall ---
     def test_examples_have_no_hardcoded_python_path(self):
@@ -443,20 +564,72 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertEqual(after["hooks"]["PreToolUse"][0]["matcher"], "Bash")
 
     def test_install_sh_dry_run_and_uninstall(self):
-        repo = self.root / "repo_copy"
+        repo = self.root / """tool kit "$HOME" 'local'"""
         for d in ("bin", "lib", "hooks", "scripts", "examples"):
             shutil.copytree(ROOT / d, repo / d)
         install = repo / "scripts/install.sh"
-        target = Path(os.environ["HOME"]) / ".local/bin/imgskim"
+        home = Path(os.environ["HOME"])
+        target = home / ".local/bin/imgskim"
+        configs = {home / spec["rel_config"]: spec["root_key"] for spec in imgskim_setup.AGENT_SPECS.values()}
 
-        subprocess.run(["bash", str(install), "--dry-run"], check=True, capture_output=True)
+        def run_install(*args):
+            subprocess.run(["/bin/bash", str(install), "--init", "all", *args], check=True, capture_output=True)
+
+        run_install("--dry-run")
         self.assertFalse(target.exists())
+        self.assertFalse(any(config.exists() for config in configs))
 
-        subprocess.run(["bash", str(install)], check=True, capture_output=True)
+        run_install()
         self.assertTrue(target.is_symlink())
+        for config, key in configs.items():
+            events = json.loads(config.read_text())[key]
+            for groups in events.values():
+                for group in groups:
+                    for hook in group["hooks"]:
+                        subprocess.run(
+                            ["/bin/sh", "-c", hook["command"]], input="{}", text=True, capture_output=True, check=True
+                        )
 
-        subprocess.run(["bash", str(install), "--uninstall"], check=True, capture_output=True)
+        run_install("--uninstall", "--dry-run")
+        self.assertTrue(target.is_symlink())
+        self.assertTrue(all(json.loads(config.read_text()) for config in configs))
+        run_install("--uninstall")
         self.assertFalse(target.exists() or target.is_symlink())
+        self.assertTrue(all(json.loads(config.read_text()) == {} for config in configs))
+
+    def test_hook_upgrade_and_uninstall_only_match_installed_commands(self):
+        config = Path.home() / ".codex/hooks.json"
+        config.parent.mkdir()
+        legacy = (ROOT / "examples/codex-hooks.json").read_text().replace("/path/to/imgskim", str(ROOT))
+        data = json.loads(legacy.replace("python3 ", "/usr/bin/python3 "))
+        groups = data["hooks"]["PreToolUse"]
+        script = ROOT / "hooks/shared/guard_fullpage.py"
+        user_hooks = [
+            {"type": "command", "command": cmd}
+            for cmd in (
+                "echo hooks/shared/guard_fullpage.py",
+                'python3 "/other/repo/hooks/shared/guard_fullpage.py"',
+                f'wrapper python3 "{script}"',
+                f'python3 "{script}" --custom',
+                f'python3 "{script}" && echo user',
+                'python3 "incomplete',
+            )
+        ]
+        groups[1]["hooks"].extend(user_hooks)
+        groups.append({"matcher": "other", "hooks": [groups[1]["hooks"][0]]})
+        groups.append({"matcher": "empty", "hooks": []})
+        data["hooks"]["CustomEvent"] = []
+        config.write_text(json.dumps(data))
+
+        result = imgskim_setup.init_agent_hooks("codex")
+        self.assertFalse(result[0]["changed"])
+        self.assertEqual(json.loads(config.read_text()), data)
+        removed = imgskim_setup.uninstall_agent_hooks("codex")
+        self.assertEqual(removed[0]["removed"], 2)
+        remaining = json.loads(config.read_text())["hooks"]
+        self.assertEqual(remaining["PreToolUse"][0]["hooks"], user_hooks)
+        self.assertEqual(remaining["PreToolUse"][1:], groups[2:])
+        self.assertEqual(remaining["CustomEvent"], [])
 
     def test_non_posix_cache_degradation(self):
         with patch.object(imgskim_common, "_is_posix", return_value=False):
@@ -464,6 +637,51 @@ class ContractAndRegressionTests(unittest.TestCase):
             self.assertTrue(cache.is_dir())
 
     # --- Group 8: Doctor, numeric range validation, redacted debug ---
+    def test_doctor_rejects_unsafe_cache_and_distinguishes_absence(self):
+        cache = imgskim_common.cache_dir_path()
+        self.assertFalse(imgskim_common.cache_status()["exists"])
+        self.assertFalse(imgskim_common.cache_status().get("unsafe"))
+        cache.parent.mkdir()
+        for kind in ("file", "link", "dangling"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    cache.write_text("occupied")
+                else:
+                    cache.symlink_to(self.cwd if kind == "link" else self.root / "missing", target_is_directory=True)
+                report = imgskim_core.run_doctor()
+                self.assertTrue(report["cache"]["exists"])
+                self.assertTrue(report["cache"]["unsafe"])
+                self.assertFalse(report["ok"])
+                cache.unlink()
+
+    def test_doctor_checks_ffmpeg_webp_output(self):
+        with (
+            patch.object(imgskim_core, "find_cwebp", return_value=None),
+            patch.object(imgskim_core, "find_sips", return_value=None),
+            patch.object(imgskim_core, "find_ffmpeg", return_value="/fake/ffmpeg"),
+        ):
+            with patch.object(subprocess, "check_output", return_value=b"") as probe:
+                report = imgskim_core.run_doctor()
+                self.assertFalse(report["encoders"]["ffmpeg"]["available"])
+                self.assertFalse(report["ok"])
+                self.assertIn("webp", probe.call_args.args[0])
+                probe.return_value = b"RIFF\x08\x00\x00\x00WEBPVP8 "
+                self.assertTrue(imgskim_core.run_doctor()["ok"])
+                probe.side_effect = subprocess.TimeoutExpired("ffmpeg", 3)
+                self.assertFalse(imgskim_core.run_doctor()["ok"])
+
+    def test_doctor_reports_missing_hooks_in_json_and_text(self):
+        repo = self.root / "incomplete"
+        for directory in ("bin", "lib"):
+            shutil.copytree(ROOT / directory, repo / directory)
+        report = imgskim_core.run_doctor(repo)
+        self.assertFalse(report["ok"])
+        missing = "hooks/codex/shrink_view_image.py"
+        self.assertFalse(report["hooks"][missing]["exists"])
+        proc = invoke_script(repo / "bin/imgskim", "--doctor", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(missing, proc.stdout)
+
     def test_doctor_range_validation_and_redacted_debug(self):
         proc = invoke_script(CLI, "--doctor", "--json", check=False, AGENT_FULLPAGE_ACTION="warn")
         report = json.loads(proc.stdout)
@@ -613,6 +831,28 @@ class ContractAndRegressionTests(unittest.TestCase):
         res_link = json.loads(invoke_script(CLI, self.local_png, "--output-dir", link_out, "--json").stdout)
         self.assertFalse(res_link["changed"])
         self.assertEqual(res_link["reason"], "unsafe_output")
+        nested = link_out / "nested"
+        res_nested = json.loads(invoke_script(CLI, self.local_png, "--output-dir", nested, "--json").stdout)
+        self.assertEqual(res_nested["reason"], "unsafe_output")
+        self.assertFalse(nested.exists())
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_inline_stats_count_only_accepted_bytes_for_both_encoders(self):
+        tiny = make_png(1600, 2, compression=9)
+        for external in ("", str(CLI)):
+            with self.subTest(external=external), patch.dict(os.environ, IMGSKIM_STATS="1", IMGSKIM_BIN=external):
+                imgskim_common.reset_stats()
+                self.assertIsNone(imgskim_hook.shrink_bytes(tiny, "image/png"))
+                stats = imgskim_common.read_stats()
+                self.assertEqual(stats["total_runs"], 1)
+                self.assertEqual(stats["changed_runs"], 0)
+                self.assertEqual(stats["by_encoder"], {})
+                data, _ = imgskim_hook.shrink_bytes(self.png_bytes, "image/png")
+                stats = imgskim_common.read_stats()
+                self.assertEqual(stats["total_runs"], 2)
+                self.assertEqual(stats["changed_runs"], 1)
+                self.assertEqual(stats["by_encoder"], {"cwebp": 1})
+                self.assertEqual(stats["saved_bytes"], len(self.png_bytes) - len(data))
 
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
     def test_inline_stats_persist_for_read_and_concurrent_mcp_and_off_by_default(self):

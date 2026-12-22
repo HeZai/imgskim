@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from imgskim_common import MIME_BY_EXT, bypass, debug_log  # noqa: E402
+from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_limits  # noqa: E402
 from imgskim_hook import run_imgskim  # noqa: E402
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
@@ -67,15 +67,15 @@ def main():
         return
 
     img_path = tool_input.get("path")
-    if not isinstance(img_path, str) or not img_path.strip():
+    if not isinstance(img_path, str) or not img_path.strip() or "\0" in img_path:
         return
     if _is_remote_or_uri(img_path):
-        debug_log("codex_skip_remote", path=img_path)
+        debug_log("codex_skip_remote")
         return
 
     # 必须能明确判定有效 cwd，无法判定时让原工具自行授权。
     cwd = payload.get("cwd")
-    if not isinstance(cwd, str) or not cwd.strip() or not os.path.isdir(cwd):
+    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd or not os.path.isdir(cwd):
         debug_log("codex_skip_no_cwd")
         return
 
@@ -98,10 +98,12 @@ def main():
     ext = os.path.splitext(target_real)[1].lower()
     if ext not in MIME_BY_EXT:
         return
-    if bypass(resolved):
+    if bypass(resolved, real_path=target_real):
         return
 
-    res = run_imgskim(resolved)
+    # 原路径只参与规则匹配，避免转码时重新跟随已切换的截图软链接。
+    _, max_edge, quality = image_limits(resolved, real_path=target_real)
+    res = run_imgskim(target_real, max_edge=max_edge, quality=quality)
     if not res:
         return
 

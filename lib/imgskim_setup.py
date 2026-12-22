@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import stat
 import time
 from pathlib import Path
@@ -24,28 +25,32 @@ AGENT_SPECS = {
     },
 }
 
-_IMGSKIM_HOOK_MARKERS = (
-    "hooks/codex/shrink_view_image.py",
-    "hooks/claude/shrink_read_image.py",
-    "hooks/claude/shrink_mcp_image.py",
-    "hooks/shared/guard_fullpage.py",
-    "hooks/agy/image_guard.py",
-)
 
-
-def _is_imgskim_hook(hook):
-    if not isinstance(hook, dict):
-        return False
-    cmd = hook.get("command")
-    if not isinstance(cmd, str):
-        return False
-    return any(marker in cmd for marker in _IMGSKIM_HOOK_MARKERS)
+def _hook_script(hook):
+    """只识别新旧示例中的 Python 直调命令，保留包装命令和自定义参数。"""
+    if not isinstance(hook, dict) or hook.get("type") != "command" or not isinstance(hook.get("command"), str):
+        return None
+    try:
+        args = shlex.split(hook["command"])
+    except ValueError:
+        return None
+    if len(args) != 2 or args[0] not in ("python3", "/usr/bin/python3"):
+        return None
+    return Path(args[1]) if os.path.isabs(args[1]) else None
 
 
 def _render_example(example_path, repo_root):
-    raw = Path(example_path).read_text(encoding="utf-8")
-    rendered = raw.replace("/path/to/imgskim", str(repo_root))
-    return json.loads(rendered)
+    template = json.loads(Path(example_path).read_text(encoding="utf-8"))
+    for events in template.values():
+        for groups in events.values():
+            for group in groups:
+                for hook in group["hooks"]:
+                    script = _hook_script(hook)
+                    if script is None:
+                        raise ValueError(f"无法识别 Hook 模板命令：{example_path}")
+                    relative = script.relative_to("/path/to/imgskim")
+                    hook["command"] = shlex.join(["python3", str(repo_root / relative)])
+    return template
 
 
 def _merge_event_groups(existing_groups, template_groups):
@@ -56,30 +61,27 @@ def _merge_event_groups(existing_groups, template_groups):
     for tpl_group in template_groups:
         matcher = tpl_group.get("matcher")
         tpl_hooks = tpl_group.get("hooks") or []
-        target_group = None
-        for grp in merged:
-            if isinstance(grp, dict) and grp.get("matcher") == matcher:
-                target_group = grp
-                break
-        if target_group is None:
+        matches = [
+            grp
+            for grp in merged
+            if isinstance(grp, dict) and grp.get("matcher") == matcher and isinstance(grp.get("hooks"), list)
+        ]
+        if not matches:
             merged.append(json.loads(json.dumps(tpl_group)))
             changed = True
             continue
-        existing_hooks = target_group.get("hooks")
-        if not isinstance(existing_hooks, list):
-            existing_hooks = []
-            target_group["hooks"] = existing_hooks
-        existing_cmds = {h.get("command") for h in existing_hooks if isinstance(h, dict)}
+        installed = {_hook_script(h) for grp in matches for h in grp["hooks"]}
         for hook in tpl_hooks:
-            if hook.get("command") not in existing_cmds:
-                existing_hooks.append(dict(hook))
-                existing_cmds.add(hook.get("command"))
+            script = _hook_script(hook)
+            if script not in installed:
+                matches[0]["hooks"].append(dict(hook))
+                installed.add(script)
                 changed = True
 
     return merged, changed
 
 
-def _remove_imgskim_groups(existing_groups):
+def _remove_imgskim_groups(existing_groups, template_groups):
     """仅移除由 imgskim 管理的 Hook 条目，保留用户的其他配置。"""
     kept_groups = []
     removed_count = 0
@@ -87,9 +89,15 @@ def _remove_imgskim_groups(existing_groups):
         if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
             kept_groups.append(grp)
             continue
-        kept_hooks = [h for h in grp["hooks"] if not _is_imgskim_hook(h)]
+        managed = {
+            _hook_script(hook)
+            for template in template_groups
+            if template.get("matcher") == grp.get("matcher")
+            for hook in template["hooks"]
+        }
+        kept_hooks = [h for h in grp["hooks"] if _hook_script(h) not in managed]
         removed_count += len(grp["hooks"]) - len(kept_hooks)
-        if kept_hooks:
+        if kept_hooks or not grp["hooks"]:
             new_grp = dict(grp)
             new_grp["hooks"] = kept_hooks
             kept_groups.append(new_grp)
@@ -202,8 +210,9 @@ def init_agent_hooks(target, *, repo_root=None, home_dir=None, dry_run=False):
     return results
 
 
-def uninstall_agent_hooks(target, *, home_dir=None, dry_run=False):
+def uninstall_agent_hooks(target, *, repo_root=None, home_dir=None, dry_run=False):
     """从指定 Agent 配置中安全移除 imgskim Hook 条目，保留所有用户配置。"""
+    root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parents[1]
     home = Path(home_dir).expanduser().resolve() if home_dir else Path.home().resolve()
     results = []
 
@@ -236,11 +245,12 @@ def uninstall_agent_hooks(target, *, home_dir=None, dry_run=False):
         section = updated.get(root_key)
         removed_total = 0
         if isinstance(section, dict):
-            for event_name in list(section.keys()):
+            template = _render_example(root / spec["example"], root)
+            for event_name, tpl_groups in template[root_key].items():
                 groups = section.get(event_name)
-                if not isinstance(groups, list):
+                if not isinstance(groups, list) or not groups:
                     continue
-                kept, removed = _remove_imgskim_groups(groups)
+                kept, removed = _remove_imgskim_groups(groups, tpl_groups)
                 removed_total += removed
                 if kept:
                     section[event_name] = kept

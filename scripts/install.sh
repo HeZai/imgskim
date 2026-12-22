@@ -64,6 +64,12 @@ if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) el
 fi
 echo "Python: ${PY_VER} ($(command -v python3))"
 
+# Bash 3.2 在 set -u 下不能展开空数组，始终保留必选的 Agent 参数。
+HOOK_ARGS=("${INIT_AGENT}")
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  HOOK_ARGS+=(--dry-run)
+fi
+
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   if [[ -L "${TARGET}" && "${TARGET}" -ef "${REPO_DIR}/bin/imgskim" ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -80,11 +86,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   fi
 
   if [[ -n "${INIT_AGENT}" ]]; then
-    EXTRA_ARGS=()
-    if [[ "${DRY_RUN}" -eq 1 ]]; then
-      EXTRA_ARGS+=(--dry-run)
-    fi
-    python3 "${REPO_DIR}/bin/imgskim" --uninstall "${INIT_AGENT}" "${EXTRA_ARGS[@]}"
+    python3 "${REPO_DIR}/bin/imgskim" --uninstall "${HOOK_ARGS[@]}"
   fi
   exit 0
 fi
@@ -134,11 +136,7 @@ else
 fi
 
 if [[ -n "${INIT_AGENT}" ]]; then
-  EXTRA_ARGS=()
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    EXTRA_ARGS+=(--dry-run)
-  fi
-  python3 "${REPO_DIR}/bin/imgskim" --init "${INIT_AGENT}" "${EXTRA_ARGS[@]}"
+  python3 "${REPO_DIR}/bin/imgskim" --init "${HOOK_ARGS[@]}"
 else
   echo ""
   echo "Next step: merge the hook snippets under ${REPO_DIR}/examples/ into:"
