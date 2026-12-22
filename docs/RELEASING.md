@@ -24,17 +24,16 @@ Releases are triggered **only** by pushing an explicit semantic version tag matc
    - Builds `imgskim-<tag>.tar.gz` and `SHA256SUMS.txt` and verifies the checksum.
    - Publishes the GitHub Release using minimal job-level `contents: write` permission.
 
-## Recommended Branch Protection for `main` / 建议的 `main` 分支保护规则
+## `main` 分支保护
 
-Configure the following rules in GitHub Repository Settings → Branches (or Rulesets):
+[GitHub Ruleset](https://github.com/HeZai/imgskim/rules/30215730) 仅适用于 `main`，不限制其他分支或版本标签。
+所有人（包括仓库管理员）都必须通过 PR 更新 `main`，不能直接推送新提交。
 
-- **Require a pull request before merging** (with at least 1 approving review for team repos).
-- **Require status checks to pass before merging**:
-  - `Test (ubuntu-24.04, Python 3.9)`
-  - `Test (ubuntu-latest, Python 3.12)`
-  - `Test (macos-latest, Python 3.9)`
-  - `Test (macos-latest, Python 3.12)`
-  - `Ruff Lint & Format`
-- **Require branches to be up to date before merging**.
-- **Disallow force pushes** and **disallow branch deletion** on `main`.
-- **Protect version tags (`v*`)** so only maintainers can create or delete release tags.
+合并前，GitHub Actions 提供的以下三项必需检查须全部通过。
+
+- `Test (ubuntu-24.04, Python 3.9)`
+- `Test (ubuntu-latest, Python 3.12)`
+- `Ruff Lint & Format`（Ruff 检查与格式校验、JSON 解析、安装脚本语法检查）
+
+有合并权限的 PR 作者可以自行合并，无需他人批准（所需批准数为 0），也无需先同步最新的 `main`。
+macOS 验证在合入 `main` 后运行，不阻塞 PR 合并。
