@@ -29,7 +29,7 @@
 
 在 `tests/test_*.py` 中使用 `unittest.TestCase`，方法以 `test_` 开头。沿用临时目录和合成图片，隔离用户配置与缓存。修改 Hook 协议时，在 `tests/fixtures/contracts/v1/` 补充 JSON 样例，覆盖正常改写和异常输入回退。
 
-CI 在 Ubuntu 和 macOS 上分别测试 Python 3.9 与 3.12，并校验 JSON、安装脚本和 Ruff 规则。当前未设置覆盖率门槛。
+CI 在 Ubuntu 上分别测试 Python 3.9 与 3.12，并校验 JSON、安装脚本和 Ruff 规则。当前未设置覆盖率门槛。
 
 ## 提交与拉取请求
 
