@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""imgskim: 将 Agent 输入图片压缩为轻量 WebP（缺 cwebp 时回退 JPEG），原文件零改动。"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.1.0"
+CACHE_DIR = os.environ.get("IMGSKIM_CACHE_DIR") or os.path.join(tempfile.gettempdir(), "imgskim")
+CACHE_TTL_SEC = 24 * 3600
+DEFAULT_DETAIL_KEYWORDS = ("contact", "sheet", "grid", "sprite", "review", "delivery", "compare", "diff")
+CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+
+
+def parse_keywords(raw):
+    return tuple(k.strip().lower() for k in raw.split(",") if k.strip())
+
+
+def get_detail_keywords():
+    override = os.environ.get("IMGSKIM_DETAIL_KEYWORDS")
+    base = parse_keywords(override) if override is not None else DEFAULT_DETAIL_KEYWORDS
+    extra = parse_keywords(os.environ.get("IMGSKIM_EXTRA_KEYWORDS", ""))
+    return base + extra
+
+
+def env_int(name, default):
+    val = os.environ.get(name)
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+def find_cwebp():
+    for cand in (
+        shutil.which("cwebp"),
+        "/opt/homebrew/bin/cwebp",
+        "/usr/local/bin/cwebp",
+        "/usr/bin/cwebp",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def find_sips():
+    return "/usr/bin/sips" if os.path.isfile("/usr/bin/sips") and os.access("/usr/bin/sips", os.X_OK) else None
+
+
+def find_ffmpeg():
+    for cand in (
+        shutil.which("ffmpeg"),
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def guess_mime(path):
+    ext = os.path.splitext(path.lower())[1]
+    return {
+        ".webp": "image/webp",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+    }.get(ext, "application/octet-stream")
+
+
+def read_dims_fast(path):
+    """纯标准库读取 PNG / JPEG / WebP 宽高，失败返回 (0, 0)。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            # PNG
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                return struct.unpack(">II", head[16:24])
+            # WebP
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+                chunk = head[12:16]
+                if chunk == b"VP8X":
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return (w, h)
+                if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+                    w, h = struct.unpack("<HH", head[26:30])
+                    return (w & 0x3FFF, h & 0x3FFF)
+                if chunk == b"VP8L" and head[20:21] == b"\x2f":
+                    bits = struct.unpack("<I", head[21:25])[0]
+                    return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+            # JPEG
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    marker_prefix = f.read(1)
+                    if not marker_prefix:
+                        break
+                    if marker_prefix != b"\xff":
+                        continue
+                    marker = f.read(1)
+                    while marker == b"\xff":
+                        marker = f.read(1)
+                    if not marker:
+                        break
+                    m = marker[0]
+                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
+                        continue
+                    seg_len_b = f.read(2)
+                    if len(seg_len_b) < 2:
+                        break
+                    seg_len = struct.unpack(">H", seg_len_b)[0]
+                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = f.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            return (w, h)
+                        break
+                    f.seek(max(0, seg_len - 2), 1)
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def read_dims(path):
+    w, h = read_dims_fast(path)
+    if w > 0 and h > 0:
+        return (w, h)
+    # 兜底调用 macOS 原生 sips 识别 HEIC/TIFF 等格式
+    sips = find_sips()
+    if sips:
+        try:
+            out = subprocess.check_output(
+                [sips, "-g", "pixelWidth", "-g", "pixelHeight", path],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            )
+            rw = rh = 0
+            for line in out.splitlines():
+                if "pixelWidth:" in line:
+                    rw = int(line.split(":")[1].strip())
+                elif "pixelHeight:" in line:
+                    rh = int(line.split(":")[1].strip())
+            return (rw, rh)
+        except Exception:
+            pass
+    return (0, 0)
+
+
+def cleanup_cache():
+    if not os.path.isdir(CACHE_DIR):
+        return
+    now = time.time()
+    removed = 0
+    try:
+        for entry in os.scandir(CACHE_DIR):
+            if removed >= 50:
+                break
+            try:
+                if now - entry.stat().st_mtime > CACHE_TTL_SEC:
+                    os.remove(entry.path)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def slim_image(in_path, max_edge=None, quality=None, min_bytes=200000, no_resize=False):
+    real_in = os.path.realpath(in_path)
+    if not os.path.isfile(real_in):
+        return {"changed": False, "path": in_path, "mime": guess_mime(in_path), "reason": "missing"}
+
+    low_path = real_in.lower()
+    base_name = os.path.basename(low_path)
+    ext = os.path.splitext(base_name)[1]
+    if ext not in IMAGE_EXTS:
+        return {"changed": False, "path": in_path, "mime": guess_mime(in_path), "reason": "not_image"}
+    if ".orig." in base_name:
+        return {"changed": False, "path": in_path, "mime": guess_mime(in_path), "reason": "orig_bypass"}
+
+    # 分级默认值：普通图控在 1280px，拼图/审图关键词放宽至 2048px 以保留单格细节
+    detail_keywords = get_detail_keywords()
+    is_detail = any(k in low_path for k in detail_keywords)
+    if max_edge is None:
+        max_edge = env_int("IMGSKIM_DETAIL_MAX_EDGE", 2048) if is_detail else env_int("IMGSKIM_MAX_EDGE", 1280)
+    if quality is None:
+        quality = env_int("IMGSKIM_DETAIL_QUALITY", 85) if is_detail else env_int("IMGSKIM_QUALITY", 78)
+
+    st = os.stat(real_in)
+    orig_bytes = st.st_size
+    ow, oh = read_dims(real_in)
+    max_dim = max(ow, oh)
+    need_resize = (not no_resize) and (max_dim > max_edge)
+
+    # 已经很小且无需缩放且本身为 WebP/JPEG 时直接跳过
+    if (orig_bytes <= min_bytes) and (not need_resize) and (ext in (".webp", ".jpg", ".jpeg")):
+        return {
+            "changed": False,
+            "path": in_path,
+            "mime": guess_mime(in_path),
+            "orig_bytes": orig_bytes,
+            "new_bytes": orig_bytes,
+            "orig_dims": [ow, oh],
+            "new_dims": [ow, oh],
+            "reason": "already_small",
+        }
+
+    cwebp = find_cwebp()
+    sips = find_sips()
+    ffmpeg = None if (cwebp or sips) else find_ffmpeg()
+
+    if cwebp:
+        encoder = "cwebp"
+        out_ext = ".webp"
+        out_mime = "image/webp"
+    elif sips:
+        encoder = "sips"
+        out_ext = ".jpg"
+        out_mime = "image/jpeg"
+    elif ffmpeg:
+        encoder = "ffmpeg"
+        out_ext = ".webp"
+        out_mime = "image/webp"
+    else:
+        return {
+            "changed": False,
+            "path": in_path,
+            "mime": guess_mime(in_path),
+            "orig_bytes": orig_bytes,
+            "new_bytes": orig_bytes,
+            "orig_dims": [ow, oh],
+            "new_dims": [ow, oh],
+            "reason": "no_encoder",
+        }
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    key_src = "{}:{}:{}:{}:{}:{}:{}:{}".format(
+        real_in, st.st_mtime_ns, orig_bytes, max_edge, quality, int(no_resize), encoder, out_ext
+    )
+    digest = hashlib.sha1(key_src.encode("utf-8")).hexdigest()[:16]
+    out_path = os.path.join(CACHE_DIR, "skim-{}{}".format(digest, out_ext))
+
+    if not os.path.isfile(out_path):
+        tmp_out = "{}.{}.tmp{}".format(out_path, os.getpid(), out_ext)
+        temp_converted = None
+        try:
+            if encoder == "cwebp":
+                src_for_cwebp = real_in
+                if ext not in CWEBP_DIRECT_EXTS:
+                    if not sips:
+                        raise RuntimeError("unsupported input for cwebp without sips")
+                    temp_converted = os.path.join(CACHE_DIR, "conv-{}-{}.png".format(digest, os.getpid()))
+                    subprocess.run(
+                        [sips, "-s", "format", "png", real_in, "--out", temp_converted],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                    )
+                    src_for_cwebp = temp_converted
+                cmd = [cwebp, "-quiet", "-q", str(quality), "-m", "4"]
+                if need_resize:
+                    if ow >= oh:
+                        cmd += ["-resize", str(max_edge), "0"]
+                    else:
+                        cmd += ["-resize", "0", str(max_edge)]
+                cmd += [src_for_cwebp, "-o", tmp_out]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            elif encoder == "sips":
+                cmd = [sips]
+                if need_resize:
+                    cmd += ["-Z", str(max_edge)]
+                cmd += ["-s", "format", "jpeg", "-s", "formatOptions", str(quality), real_in, "--out", tmp_out]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            else:
+                cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", real_in]
+                if need_resize:
+                    vf = "scale='min({},iw)':'min({},ih)':force_original_aspect_ratio=decrease".format(
+                        max_edge, max_edge
+                    )
+                    cmd += ["-vf", vf]
+                cmd += ["-quality", str(quality), "-frames:v", "1", tmp_out]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+            if os.path.isfile(tmp_out):
+                os.replace(tmp_out, out_path)
+        except Exception:
+            for p in (tmp_out, temp_converted):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            return {
+                "changed": False,
+                "path": in_path,
+                "mime": guess_mime(in_path),
+                "orig_bytes": orig_bytes,
+                "new_bytes": orig_bytes,
+                "orig_dims": [ow, oh],
+                "new_dims": [ow, oh],
+                "reason": "encode_failed",
+            }
+        finally:
+            if temp_converted and os.path.exists(temp_converted):
+                try:
+                    os.remove(temp_converted)
+                except OSError:
+                    pass
+        cleanup_cache()
+
+    new_bytes = os.path.getsize(out_path)
+    nw, nh = read_dims(out_path)
+    # 若未缩放且压后反而更大（或省不到 5%），保留原图
+    if (not need_resize) and new_bytes >= int(orig_bytes * 0.95):
+        return {
+            "changed": False,
+            "path": in_path,
+            "mime": guess_mime(in_path),
+            "orig_bytes": orig_bytes,
+            "new_bytes": orig_bytes,
+            "orig_dims": [ow, oh],
+            "new_dims": [ow, oh],
+            "reason": "no_gain",
+        }
+
+    return {
+        "changed": True,
+        "path": out_path,
+        "mime": out_mime,
+        "encoder": encoder,
+        "orig_bytes": orig_bytes,
+        "new_bytes": new_bytes,
+        "orig_dims": [ow, oh],
+        "new_dims": [nw, nh],
+        "tier": "detail" if is_detail else "normal",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="imgskim",
+        description="Compress large images into lightweight WebP copies for coding agents without touching originals.",
+    )
+    parser.add_argument("path", help="Input image path")
+    parser.add_argument("--max-edge", type=int, default=None, help="Max long-edge pixels (default: 1280 normal / 2048 detail)")
+    parser.add_argument("--quality", type=int, default=None, help="Encoder quality 0-100 (default: 78 normal / 85 detail)")
+    parser.add_argument("--min-bytes", type=int, default=200000, help="Skip WebP/JPEG files smaller than this when no resize is needed")
+    parser.add_argument("--no-resize", action="store_true", help="Transcode only without changing pixel dimensions")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    parser.add_argument("--version", action="version", version="%(prog)s {}".format(VERSION))
+    args = parser.parse_args()
+
+    res = slim_image(
+        args.path,
+        max_edge=args.max_edge,
+        quality=args.quality,
+        min_bytes=args.min_bytes,
+        no_resize=args.no_resize,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(res["path"])
+
+
+if __name__ == "__main__":
+    main()

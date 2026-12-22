@@ -1,0 +1,16 @@
+{
+  "imgskim-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/imgskim/hooks/agy/image_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
