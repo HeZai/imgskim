@@ -30,7 +30,7 @@ Configure the following rules in GitHub Repository Settings → Branches (or Rul
 
 - **Require a pull request before merging** (with at least 1 approving review for team repos).
 - **Require status checks to pass before merging**:
-  - `Test (ubuntu-latest, Python 3.9)`
+  - `Test (ubuntu-24.04, Python 3.9)`
   - `Test (ubuntu-latest, Python 3.12)`
   - `Test (macos-latest, Python 3.9)`
   - `Test (macos-latest, Python 3.12)`
