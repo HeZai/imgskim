@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,53 +20,62 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
-          - os: ubuntu-latest
-            python-version: "3.12"
-          - os: macos-latest
-            python-version: "3.9"
-          - os: macos-latest
-            python-version: "3.12"
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[
+            {"os": "ubuntu-24.04", "python-version": "3.9"},
+            {"os": "ubuntu-latest", "python-version": "3.12"}
+          ]' || '[
+            {"os": "ubuntu-24.04", "python-version": "3.9"},
+            {"os": "ubuntu-latest", "python-version": "3.12"},
+            {"os": "macos-latest", "python-version": "3.9 & 3.12"}
+          ]') }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Install and check encoders
+        id: encoders
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install webp
+            sips --version
+          else
+            sudo apt-get update
+            sudo apt-get install -y webp
+          fi
+          cwebp -version
+
+      - name: Set up Python 3.9
+        id: python39
+        if: runner.os == 'macOS' || matrix.python-version == '3.9'
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.9"
 
-      - name: Install cwebp (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y webp
-          cwebp -version
-
-      - name: Install cwebp (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install webp
-          cwebp -version
-
-      - name: Validate JSON files
-        run: |
-          python -c "
-          import json, pathlib, sys
-          files = list(pathlib.Path('examples').glob('*.json')) + list(pathlib.Path('tests').rglob('*.json'))
-          for path in sorted(files):
-              json.loads(path.read_text(encoding='utf-8'))
-              print(f'OK: {path}')
-          "
-
-      - name: Validate install.sh syntax
-        run: bash -n scripts/install.sh
-
-      - name: Run unit and contract tests
+      - name: Run unit and contract tests (Python 3.9)
+        id: tests39
+        if: steps.python39.outcome == 'success'
         run: python -m unittest discover -s tests -v
+
+      # 即使 3.9 安装或测试失败，也独立验证 3.12。共用环境失败或运行已取消时停止。
+      - name: Set up Python 3.12
+        id: python312
+        if: ${{ !cancelled() && steps.encoders.outcome == 'success' && (runner.os == 'macOS' || matrix.python-version == '3.12') }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit and contract tests (Python 3.12)
+        id: tests312
+        if: ${{ !cancelled() && steps.python312.outcome == 'success' }}
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify both macOS test results
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          test "${{ steps.tests39.outcome }}" = success
+          test "${{ steps.tests312.outcome }}" = success
 
   lint:
     name: Ruff Lint & Format
@@ -82,3 +97,18 @@ jobs:
 
       - name: Run Ruff format check (including bin/imgskim)
         run: ruff format --check . bin/imgskim
+
+      - name: Validate JSON files
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          for directory in ("examples", "tests"):
+              for path in sorted(Path(directory).rglob("*.json")):
+                  json.loads(path.read_text(encoding="utf-8"))
+                  print(f"OK: {path}")
+          PY
+
+      - name: Validate install.sh syntax
+        run: bash -n scripts/install.sh
