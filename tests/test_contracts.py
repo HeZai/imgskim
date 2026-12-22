@@ -814,7 +814,9 @@ class ContractAndRegressionTests(unittest.TestCase):
         cached.write_bytes(oversized)
         alias = self.cwd / "alias.webp"
         alias.symlink_to(cached)
-        for source in (cached, alias):
+        linked = self.cwd / "linked.webp"
+        os.link(cached, linked)
+        for source in (cached, alias, linked):
             with self.subTest(source=source):
                 batch = json.loads(invoke_script(CLI, self.local_png, source, "--json").stdout)
                 fresh, second = batch["results"]
@@ -823,6 +825,44 @@ class ContractAndRegressionTests(unittest.TestCase):
                 self.assertTrue(fresh["changed"])
                 self.assertNotEqual(fresh["path"], str(cached))
                 self.assertEqual(fresh["new_bytes"], first["new_bytes"])
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_batch_refresh_with_symlink_loop_uses_an_unused_cache_name(self):
+        first = json.loads(invoke_script(CLI, self.local_png, "--json").stdout)
+        cached = Path(first["path"])
+        oversized = cached.read_bytes().ljust(len(self.png_bytes) + 1, b"\0")
+        cached.write_bytes(oversized)
+        os.utime(cached, (123456, 123456))
+        loop = self.cwd / "loop.png"
+        loop.symlink_to(loop.name)
+        for cleanup in ("0", "1"):
+            with self.subTest(cleanup=cleanup):
+                proc = invoke_script(CLI, self.local_png, loop, "--json", IMGSKIM_CACHE_CLEANUP=cleanup)
+                fresh, invalid = json.loads(proc.stdout)["results"]
+                self.assertEqual(invalid["reason"], "missing")
+                self.assertTrue(fresh["changed"], fresh)
+                self.assertEqual(fresh["new_bytes"], first["new_bytes"])
+                self.assertNotEqual(fresh["path"], str(cached))
+                self.assertEqual(cached.read_bytes(), oversized)
+                self.assertEqual(len(list(cached.parent.glob("skim-*"))), 2)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_batch_builds_input_ids_only_once_when_needed(self):
+        inputs = [self.cwd / f"screen-{i}.png" for i in range(3)]
+        for item in inputs:
+            item.write_bytes(self.png_bytes)
+        with patch.object(imgskim_common, "_input_file_ids", wraps=imgskim_common._input_file_ids) as collect:
+            first = imgskim_core.batch_slim_images(inputs)
+            self.assertEqual(imgskim_core.batch_slim_images(inputs), first)
+            collect.assert_not_called()
+            for cleanup in ("0", "1"):
+                with self.subTest(cleanup=cleanup), patch.dict(os.environ, IMGSKIM_CACHE_CLEANUP=cleanup):
+                    for result in first:
+                        cached = Path(result["path"])
+                        cached.write_bytes(cached.read_bytes().ljust(len(self.png_bytes) + 1, b"\0"))
+                    collect.reset_mock()
+                    self.assertEqual(imgskim_core.batch_slim_images(inputs), first)
+                    collect.assert_called_once()
 
     def test_hooks_reject_external_copy_with_less_than_five_percent_savings(self):
         # 模拟旧 CLI 按缩放结果改写，并故意让元数据与实际文件大小不同。
@@ -981,10 +1021,64 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertEqual(stats["saved_bytes"], 2 * len(raw) - len(detail) - len(full))
 
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_inline_hooks_transcode_without_a_usable_persistent_cache(self):
+        # 用普通文件占用缓存父目录，即使用特权用户运行也无法在其中建目录。
+        self.cache_dir.write_bytes(b"occupied")
+        os.environ.update(IMGSKIM_STATS="1", IMGSKIM_STATS_DIR=str(self.root / "stats"))
+        read_calls = self.trace_cwebp()
+        raw = b64(self.png_bytes)
+        read = {
+            "tool_input": {"file_path": str(self.local_png)},
+            "tool_response": {"type": "image", "file": {"type": "image/png", "base64": raw}},
+        }
+        mcp = {"tool_response": [{"type": "image", "mimeType": "image/png", "data": raw}]}
+        for hook, payload in ((READ, read), (MCP, mcp)):
+            with self.subTest(hook=hook.name):
+                output = invoke_script(hook, payload=payload).stdout
+                self.assertTrue(output)
+                updated = json.loads(output)["hookSpecificOutput"]["updatedToolOutput"]
+                data = updated["file"]["base64"] if hook == READ else updated[0]["data"]
+                self.assertLess(len(base64.b64decode(data)), len(self.png_bytes) * 0.95)
+        self.assertEqual(len(read_calls()), 2)
+        self.assertEqual(self.cache_dir.read_bytes(), b"occupied")
+        self.assertFalse(list(self.root.glob("imgskim-*")))
+        stats = imgskim_common.read_stats()
+        self.assertEqual((stats["total_runs"], stats["changed_runs"]), (2, 2))
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_inline_cache_publish_failure_keeps_encoded_bytes_without_retry(self):
+        read_calls = self.trace_cwebp()
+        with patch.object(imgskim_core.os, "replace", side_effect=PermissionError):
+            data, info = imgskim_hook.shrink_bytes(self.png_bytes, "image/png")
+        self.assertEqual(len(read_calls()), 1)
+        self.assertEqual(len(data), info["new_bytes"])
+        self.assertFalse(Path(info["path"]).exists())
+        self.assertFalse(list(self.cache_dir.rglob("skim-*")))
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_computer_reencodes_resized_cache_and_reuses_repaired_copy(self):
+        read_calls = self.trace_cwebp()
+        payload = {
+            "tool_name": "mcp__computer__screenshot",
+            "tool_response": [{"type": "image", "mimeType": "image/png", "data": b64(self.png_bytes)}],
+        }
+        original = invoke_script(MCP, payload=payload).stdout
+        (cached,) = imgskim_common.cache_dir_path().glob("skim-*.webp")
+        self.assertEqual(imgskim_core.read_dims_fast(cached), (1600, 180))
+        resized = imgskim_core.slim_image(str(self.local_png), max_edge=1280)
+        self.assertEqual(resized["new_dims"], (1280, 144))
+        cached.write_bytes(Path(resized["path"]).read_bytes())
+        self.assertEqual(invoke_script(MCP, payload=payload).stdout, original)
+        self.assertEqual(imgskim_core.read_dims_fast(cached), (1600, 180))
+        self.assertEqual(invoke_script(MCP, payload=payload).stdout, original)
+        self.assertEqual(len(read_calls()), 3)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
     def test_inline_cache_reuses_qualified_bytes_and_distinguishes_changed_content(self):
         read_calls = self.trace_cwebp()
         raw = make_png(1600, 2, compression=9)
         read = {
+            "cwd": str(self.cwd),
             "tool_input": {"file_path": "absent.png"},
             "tool_response": {"type": "image", "file": {"type": "image/png", "base64": b64(raw)}},
         }
