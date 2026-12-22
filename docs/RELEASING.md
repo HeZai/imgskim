@@ -22,29 +22,35 @@
 
 在原 `main` 的 `push` 运行中确认提交 SHA 和运行器分配错误，选择 **Re-run jobs → Re-run failed jobs** 保留已成功的任务。查看同一运行的最新尝试，核对两组 Linux 测试、静态检查和 macOS 两个版本均已通过。若 Release 已停止，再重跑同一标签的完整 Release，无需重打标签。
 
-## Release Process / 发布流程
+## 发布流程
 
-Releases are triggered **only** by pushing an explicit semantic version tag matching `v*` (e.g., `v0.2.0`).
+1. 在版本 PR 中更新 `lib/imgskim_core.py` 的 `VERSION`，例如 `0.2.0`，并完成本地检查。
 
-1. Update `VERSION` in `lib/imgskim_core.py` (e.g., `VERSION = "0.2.0"`).
-2. Ensure all local checks pass:
    ```bash
    python3 -m unittest discover -s tests -v
    ruff check . bin/imgskim
    ruff format --check . bin/imgskim
    bash -n scripts/install.sh
    ```
-3. Merge the version-bump PR to `main`.
-4. Create and push an annotated tag matching `v<VERSION>`:
+
+2. 合入 `main` 后即可推送 `v<VERSION>` 标签。用目标合并提交的完整 SHA 替换下方占位符，即使 `main` 已前进也能选中正确版本。
+
    ```bash
-   git tag -a v0.2.0 -m "Release v0.2.0"
-   git push origin v0.2.0
+   git fetch origin main
+   git tag -a v0.2.0 -m "Release v0.2.0" "合并提交的完整SHA"
+   git push origin refs/tags/v0.2.0
    ```
-5. `.github/workflows/release.yml` automatically:
-   - Verifies the tag name matches `lib/imgskim_core.py`'s `VERSION`.
-   - Runs `unittest`, `ruff`, and `bash -n` with `cwebp` installed.
-   - Builds `imgskim-<tag>.tar.gz` and `SHA256SUMS.txt` and verifies the checksum.
-   - Publishes the GitHub Release using minimal job-level `contents: write` permission.
+
+3. 在 Actions → Release 查看标签解析出的提交 SHA 和对应 CI 链接。同一标签串行发布。只读任务核对 `VERSION`，只接受 `ci.yml` 中同一 SHA 的 `main` 推送所触发的最新运行及其最新尝试。部分重跑时，每项任务使用该运行内最近一次结果。Linux 两个版本、静态检查和 macOS 两个版本的必要步骤均须成功。
+4. 验证通过后直接从固定 SHA 生成 `imgskim-<标签>.tar.gz`，生成并自检 `SHA256SUMS.txt`。只有发布任务拥有写权限。上传前再次确认版本不存在且远端标签仍指向该提交，随后上传两个附件并自动生成发布说明。
+
+### 等待上限与恢复
+
+- **没有匹配运行**时最多查找 2 分钟。请核对合并提交与原 `main` 推送记录。若记录确实不存在，则缺少发布依据，PR 和手动运行均不能替代。
+- **正在排队或执行**时最多等待 35 分钟。运行失败、取消、跳过必要步骤或无法核实结果时立即停止。根据日志链接检查原运行，必要时只重跑失败任务。改动 CI 任务名或必要步骤名时，同步更新 `scripts/check_release_ci.py` 和发布验证用例。
+- 原运行全部通过后，在同一标签的 Release 选择 **Re-run jobs → Re-run all jobs**，无需重打标签。仅重跑发布任务会因未重新验证而停止。
+- 标签不匹配、移动、消失或已有同名版本时，先核对标签历史与现有附件。流程不会重建标签或覆盖已有版本。建议将 `v*` 标签的创建权限限制给维护者，并禁止移动和删除。
+- 若触发时完整 CI 已通过，记录 Release 从创建到完成的耗时（含排队），目标为 30 秒内。没有符合条件的真实发布样本时标记为待验证。
 
 ## `main` 分支保护
 
