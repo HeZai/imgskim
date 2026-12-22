@@ -7,22 +7,29 @@ import os
 import secrets
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from imgskim_common import EXT_BY_MIME, cleanup_cache, env_int, private_cache
-from imgskim_hook import HOOK_SECONDS, shrink_bytes
+from imgskim_common import EXT_BY_MIME, MIN_BYTES_RANGE, cleanup_cache, env_int, private_cache  # noqa: E402
+from imgskim_hook import HOOK_SECONDS, shrink_bytes  # noqa: E402
 
-MIN_B64_LEN = env_int("IMGSKIM_MCP_MIN_B64", env_int("CLAUDE_MCP_IMG_MIN_B64", 180000))
+MIN_B64_LEN = env_int(
+    "IMGSKIM_MCP_MIN_B64",
+    env_int("CLAUDE_MCP_IMG_MIN_B64", 180000, min_value=MIN_BYTES_RANGE[0], max_value=MIN_BYTES_RANGE[1]),
+    min_value=MIN_BYTES_RANGE[0],
+    max_value=MIN_BYTES_RANGE[1],
+)
 MODE = (os.environ.get("IMGSKIM_MCP_MODE") or os.environ.get("CLAUDE_MCP_IMG_MODE") or "shrink").strip().lower()
+MAX_WORKERS = env_int("IMGSKIM_MCP_CONCURRENCY", 4, min_value=1, max_value=8)
 
 
-def offload(data, mime):
+def offload(data, mime, cache=None):
+    """将图片安全写入私有缓存文件（0600），写入失败绝不回吐 Base64。"""
     try:
-        cache = private_cache()
-        cleanup_cache(cache)
-        ext = EXT_BY_MIME.get(mime.lower(), ".bin")
-        path = cache / f"mcp-{secrets.token_hex(16)}{ext}"
+        target_cache = cache if cache is not None else private_cache()
+        ext = EXT_BY_MIME.get(mime.lower(), ".bin") if isinstance(mime, str) else ".bin"
+        path = target_cache / f"mcp-{secrets.token_hex(16)}{ext}"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "wb") as output:
@@ -35,8 +42,13 @@ def offload(data, mime):
     return {"type": "text", "text": f"[imgskim：图片已保存至 {path}]"}
 
 
-def shrink_b64_block(block, no_resize, deadline):
-    if not isinstance(block, dict) or block.get("type") != "image":
+def _is_image_block(block):
+    return isinstance(block, dict) and block.get("type") == "image"
+
+
+def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cache_error=False):
+    """处理单个图片块，异常字段或未知格式安全回退为原块。"""
+    if not _is_image_block(block):
         return block
 
     # 同时兼容 Anthropic ImageBlock(source.data) 与 MCP 原始 ImageContent(data)。
@@ -48,7 +60,13 @@ def shrink_b64_block(block, no_resize, deadline):
     mime = image.get(mime_key) or "image/png"
     if not isinstance(b64, str) or not isinstance(mime, str):
         return block
-    shrink = len(b64) > MIN_B64_LEN
+
+    # 未知图片格式在 shrink 模式下安全放行。
+    known_mime = mime.lower() in EXT_BY_MIME
+    if not known_mime and MODE != "offload":
+        return block
+
+    shrink = known_mime and len(b64) > MIN_B64_LEN
     if not shrink and MODE != "offload":
         return block
     try:
@@ -60,37 +78,92 @@ def shrink_b64_block(block, no_resize, deadline):
 
     result = shrink_bytes(raw, mime, no_resize=no_resize, deadline=deadline) if shrink else None
     if MODE == "offload":
+        if offload_cache_error:
+            return {"type": "text", "text": "[imgskim：图片落盘失败，请检查缓存目录权限和剩余空间]"}
         # 大小阈值和编码收益只决定是否转码，不影响落盘。
-        return offload(result[0], result[1]["mime"]) if result else offload(raw, mime)
+        return (
+            offload(result[0], result[1]["mime"], cache=offload_cache)
+            if result
+            else offload(raw, mime, cache=offload_cache)
+        )
     if not result:
         return block
 
     data, info = result
-    updated = {**image, mime_key: info["mime"], "data": base64.b64encode(data).decode("ascii")}
+    out_mime = info.get("mime")
+    if not isinstance(out_mime, str):
+        return block
+    updated = {**image, mime_key: out_mime, "data": base64.b64encode(data).decode("ascii")}
     return dict(block, source=updated) if anthropic else updated
+
+
+def process_blocks(blocks, no_resize, deadline):
+    """按原始顺序处理块列表：多图时启用有界并发并共享总预算，每批最多清理一次缓存。"""
+    offload_cache = None
+    offload_cache_error = False
+    if MODE == "offload" and any(_is_image_block(b) for b in blocks):
+        try:
+            offload_cache = private_cache()
+            # 每批 MCP 输出仅执行一次按需缓存清理。
+            cleanup_cache(offload_cache)
+        except OSError:
+            offload_cache_error = True
+
+    image_indices = [i for i, b in enumerate(blocks) if _is_image_block(b)]
+    if len(image_indices) <= 1 or MAX_WORKERS <= 1:
+        return [shrink_b64_block(block, no_resize, deadline, offload_cache, offload_cache_error) for block in blocks]
+
+    updated = list(blocks)
+    workers = min(MAX_WORKERS, len(image_indices))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            idx: pool.submit(shrink_b64_block, blocks[idx], no_resize, deadline, offload_cache, offload_cache_error)
+            for idx in image_indices
+        }
+        for idx in image_indices:
+            try:
+                updated[idx] = futures[idx].result()
+            except (OSError, ValueError):
+                updated[idx] = blocks[idx]
+    return updated
 
 
 def main():
     deadline = time.monotonic() + HOOK_SECONDS
     try:
         payload = json.load(sys.stdin)
-    except ValueError:
+    except (ValueError, OSError):
+        return
+    if not isinstance(payload, dict):
         return
 
     # 基于绝对像素坐标的 computer-use 工具只转码，不缩放。
     no_resize = "computer" in str(payload.get("tool_name") or "").lower()
     response = payload.get("tool_response")
-    blocks = response.get("content") if isinstance(response, dict) else response
+    if isinstance(response, dict):
+        blocks = response.get("content")
+    elif isinstance(response, list):
+        blocks = response
+    else:
+        return
     if not isinstance(blocks, list):
         return
-    updated = [shrink_b64_block(block, no_resize, deadline) for block in blocks]
+
+    updated = process_blocks(blocks, no_resize, deadline)
     if updated == blocks:
         return
     result = dict(response, content=updated) if isinstance(response, dict) else updated
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PostToolUse",
-        "updatedToolOutput": result,
-    }}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": result,
+                }
+            },
+            ensure_ascii=False,
+        )
+    )
 
 
 if __name__ == "__main__":

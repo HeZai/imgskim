@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0",
+  "agent": "agy",
+  "hook": "hooks/agy/image_guard.py",
+  "source": "Antigravity (AGY) PreToolUse hook protocol (read_file / view_file)",
+  "cases": [
+    {
+      "name": "normal_png_sets_low",
+      "input": {
+        "toolCall": {
+          "args": {
+            "Path": "/tmp/screen.png"
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_resolution": "low"
+    },
+    {
+      "name": "preview_does_not_match_review",
+      "input": {
+        "toolCall": {
+          "args": {
+            "Path": "/tmp/preview.png"
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_resolution": "low"
+    },
+    {
+      "name": "review_sets_medium_and_preserves_other_image_options",
+      "input": {
+        "toolCall": {
+          "args": {
+            "Path": "/tmp/design_review.tiff",
+            "ImageOptions": {
+              "CustomFlag": true
+            }
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_resolution": "medium",
+      "expect_preserved_option": ["CustomFlag", true]
+    },
+    {
+      "name": "orig_bypass_does_not_overwrite",
+      "input": {
+        "toolCall": {
+          "args": {
+            "Path": "/tmp/frame.orig.png"
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_no_overwrite": true
+    },
+    {
+      "name": "explicit_high_resolution_passes_through",
+      "input": {
+        "toolCall": {
+          "args": {
+            "Path": "/tmp/screen.png",
+            "ImageOptions": {
+              "MediaResolution": "high"
+            }
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_no_overwrite": true
+    },
+    {
+      "name": "malformed_payload_degrades_to_allow",
+      "input": "unexpected",
+      "expect_decision": "allow",
+      "expect_no_overwrite": true
+    }
+  ]
+}

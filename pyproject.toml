@@ -1,0 +1,12 @@
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+include = ["*.py", "bin/imgskim"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

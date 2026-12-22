@@ -2,307 +2,292 @@
 """imgskim: 将 Agent 输入图片压缩为轻量 WebP（缺 cwebp 时回退 JPEG），原文件零改动。"""
 
 import argparse
-import hashlib
 import json
 import os
-import shutil
-import struct
-import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from imgskim_common import ENCODE_SECONDS, MIME_BY_EXT, bypass, cleanup_cache, env_int, image_limits, private_cache
+from imgskim_common import (  # noqa: E402
+    MAX_EDGE_RANGE,
+    MIN_BYTES_RANGE,
+    QUALITY_RANGE,
+    cache_status,
+    clean_cache_explicit,
+    cleanup_cache,
+    private_cache,
+    read_stats,
+    reset_stats,
+)
+from imgskim_core import (  # noqa: E402
+    VERSION,
+    batch_slim_images,
+    find_cwebp,
+    find_ffmpeg,
+    find_sips,
+    read_dims_fast,
+    run_doctor,
+    slim_image,
+)
+from imgskim_setup import init_agent_hooks, uninstall_agent_hooks  # noqa: E402
 
-VERSION = "0.1.0"
-CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
-
-
-def find_cwebp():
-    for cand in (
-        shutil.which("cwebp"),
-        "/opt/homebrew/bin/cwebp",
-        "/usr/local/bin/cwebp",
-        "/usr/bin/cwebp",
-    ):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-def find_sips():
-    return "/usr/bin/sips" if os.path.isfile("/usr/bin/sips") and os.access("/usr/bin/sips", os.X_OK) else None
-
-
-def find_ffmpeg():
-    for cand in (
-        shutil.which("ffmpeg"),
-        "/opt/homebrew/bin/ffmpeg",
-        "/usr/local/bin/ffmpeg",
-        "/usr/bin/ffmpeg",
-    ):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-def read_tiff_dims(f, head):
-    """读取经典 TIFF 第一个图像目录中的 ImageWidth 和 ImageLength。"""
-    order = "<" if head[:2] == b"II" else ">"
-    f.seek(struct.unpack_from(order + "I", head, 4)[0])
-    count = struct.unpack(order + "H", f.read(2))[0]
-    dims = {}
-    for _ in range(count):
-        tag, kind, length, value = struct.unpack(order + "HHI4s", f.read(12))
-        if tag in (256, 257) and length == 1 and kind in (3, 4):
-            dims[tag] = struct.unpack_from(order + ("H" if kind == 3 else "I"), value)[0]
-            if len(dims) == 2:
-                return dims[256], dims[257]
-    return (0, 0)
+# 保持向后兼容的模块级导出（供 runpy 与外部脚本调用）。
+__all__ = [
+    "VERSION",
+    "cleanup_cache",
+    "find_cwebp",
+    "find_ffmpeg",
+    "find_sips",
+    "main",
+    "private_cache",
+    "read_dims_fast",
+    "slim_image",
+]
 
 
-def read_dims_fast(path):
-    """从常见图片的文件头读取宽高，失败返回 (0, 0)。"""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(64)
-            # PNG
-            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
-                return struct.unpack(">II", head[16:24])
-            if head[:4] in (b"II*\x00", b"MM\x00*"):
-                return read_tiff_dims(f, head)
-            if head[:6] in (b"GIF87a", b"GIF89a"):
-                return struct.unpack_from("<HH", head, 6)
-            if head[:2] == b"BM" and int.from_bytes(head[14:18], "little") >= 40:
-                width, height = struct.unpack_from("<ii", head, 18)
-                return width, abs(height)
-            # WebP
-            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
-                chunk = head[12:16]
-                if chunk == b"VP8X":
-                    w = 1 + int.from_bytes(head[24:27], "little")
-                    h = 1 + int.from_bytes(head[27:30], "little")
-                    return (w, h)
-                if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
-                    w, h = struct.unpack("<HH", head[26:30])
-                    return (w & 0x3FFF, h & 0x3FFF)
-                if chunk == b"VP8L" and head[20:21] == b"\x2f":
-                    bits = struct.unpack("<I", head[21:25])[0]
-                    return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
-            # JPEG
-            if head[:2] == b"\xff\xd8":
-                f.seek(2)
-                while True:
-                    marker_prefix = f.read(1)
-                    if not marker_prefix:
-                        break
-                    if marker_prefix != b"\xff":
-                        continue
-                    marker = f.read(1)
-                    while marker == b"\xff":
-                        marker = f.read(1)
-                    if not marker:
-                        break
-                    m = marker[0]
-                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
-                        continue
-                    seg_len_b = f.read(2)
-                    if len(seg_len_b) < 2:
-                        break
-                    seg_len = struct.unpack(">H", seg_len_b)[0]
-                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                        sof = f.read(5)
-                        if len(sof) == 5:
-                            h, w = struct.unpack(">HH", sof[1:5])
-                            return (w, h)
-                        break
-                    f.seek(max(0, seg_len - 2), 1)
-    except Exception:
-        pass
-    return (0, 0)
+def _ranged_int(low, high):
+    """构造带范围校验的 argparse 整数类型转换器。"""
 
-
-def read_dims(path, deadline):
-    w, h = read_dims_fast(path)
-    if w > 0 and h > 0:
-        return (w, h)
-    # 兜底调用 macOS 原生 sips 识别 HEIC/TIFF 等格式
-    sips = find_sips()
-    if sips:
+    def _parse(raw):
         try:
-            out = subprocess.check_output(
-                [sips, "-g", "pixelWidth", "-g", "pixelHeight", path],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=min(5, deadline - time.monotonic()),
-            )
-            rw = rh = 0
-            for line in out.splitlines():
-                if "pixelWidth:" in line:
-                    rw = int(line.split(":")[1].strip())
-                elif "pixelHeight:" in line:
-                    rh = int(line.split(":")[1].strip())
-            return (rw, rh)
-        except Exception:
-            pass
-    return (0, 0)
+            value = int(raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"必须为整数 / must be an integer: {raw}") from exc
+        if value < low or value > high:
+            raise argparse.ArgumentTypeError(f"必须在 {low}..{high} 之间 / must be in range {low}..{high}: {value}")
+        return value
+
+    return _parse
 
 
-def run_encoder(cmd, deadline):
-    subprocess.run(
-        cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        timeout=deadline - time.monotonic(),
+def _print_doctor_human(report):
+    status = "OK" if report["ok"] else "WARN"
+    print(f"imgskim doctor ({status}) - v{report['version']} ({report['platform']})")
+    py = report["python"]
+    print(f"  Python: {py['version']} ({'ok' if py['ok'] else 'need >= 3.9'})")
+    for name, info in report["encoders"].items():
+        state = info["path"] if info["available"] else "not found / 未安装"
+        print(f"  Encoder {name}: {state}")
+    cache = report["cache"]
+    print(
+        f"  Cache: {cache['dir']} "
+        f"(managed={cache['managed_files']}, expired={cache['expired_files']}, "
+        f"auto_cleanup={'on' if cache['auto_cleanup'] else 'off'})"
     )
+    if report["env_issues"]:
+        print("  Env issues / 环境变量问题:")
+        for item in report["env_issues"]:
+            print(f"    - {item}")
+    if report["deprecated_env"]:
+        print("  Deprecated env vars / 旧环境变量（仍兼容，建议迁移）:")
+        for item in report["deprecated_env"]:
+            print(f"    - {item}")
+    if report["warnings"]:
+        print("  Warnings / 提示:")
+        for item in report["warnings"]:
+            print(f"    - {item}")
 
 
-def encode(encoder, source, target, size, max_edge, quality, deadline):
-    name, executable = encoder
-    width, height = size
-    resize = max_edge is not None and max(size) > max_edge
-    if name == "cwebp":
-        cmd = [executable, "-quiet", "-q", str(quality), "-m", "4"]
-        if resize:
-            cmd += ["-resize", str(max_edge), "0"] if width >= height else ["-resize", "0", str(max_edge)]
-        cmd += [source, "-o", target]
-    elif name == "sips":
-        cmd = [executable]
-        if resize:
-            cmd += ["-Z", str(max_edge)]
-        cmd += ["-s", "format", "jpeg", "-s", "formatOptions", str(quality), source, "--out", target]
-    else:
-        cmd = [executable, "-y", "-loglevel", "error", "-i", source]
-        if resize:
-            vf = f"scale='min({max_edge},iw)':'min({max_edge},ih)':force_original_aspect_ratio=decrease"
-            cmd += ["-vf", vf]
-        cmd += ["-quality", str(quality), "-frames:v", "1", target]
-    run_encoder(cmd, deadline)
-    dims = read_dims_fast(target)
-    if not all(dims):
-        raise ValueError("无法识别编码结果的尺寸")
-    return dims
+def _print_cache_status_human(info):
+    print(f"Cache dir / 缓存目录: {info['dir']}")
+    print(f"  Exists / 已存在: {info['exists']}")
+    print(f"  Auto cleanup / 自动清理: {'on' if info['auto_cleanup'] else 'off'} (TTL={info['ttl_hours']}h)")
+    print(f"  Managed files / 受管文件: {info['managed_files']} ({info['managed_bytes']} bytes)")
+    print(f"  Expired files / 过期文件: {info['expired_files']} ({info['expired_bytes']} bytes)")
+    print(f"  Other entries / 其他条目（不会触碰）: {info['other_entries']}")
 
 
-def slim_image(in_path, max_edge=None, quality=None, min_bytes=200000, no_resize=False):
-    real_in = os.path.realpath(in_path)
-    ext = os.path.splitext(real_in)[1].lower()
-    mime = MIME_BY_EXT.get(ext, "application/octet-stream")
-
-    def unchanged(reason):
-        return {"changed": False, "path": in_path, "mime": mime, "reason": reason, **original}
-
-    original = {}
-    if not os.path.isfile(real_in):
-        return unchanged("missing")
-    if ext not in MIME_BY_EXT:
-        return unchanged("not_image")
-    if bypass(in_path):
-        return unchanged("orig_bypass")
-
-    tier, default_edge, default_quality = image_limits(in_path)
-    if max_edge is None:
-        max_edge = default_edge
-    if quality is None:
-        quality = default_quality
-    deadline = time.monotonic() + min(ENCODE_SECONDS, env_int("_IMGSKIM_ENCODE_SECONDS", ENCODE_SECONDS))
-    st = os.stat(real_in)
-    size = read_dims(real_in, deadline)
-    original = {"orig_bytes": st.st_size, "new_bytes": st.st_size, "orig_dims": size, "new_dims": size}
-
-    if st.st_size <= min_bytes and ext in (".webp", ".jpg", ".jpeg"):
-        if no_resize or (all(size) and max(size) <= max_edge):
-            return unchanged("already_small")
-
-    sips = find_sips()
-    cwebp = find_cwebp()
-    if cwebp and (ext in CWEBP_DIRECT_EXTS or sips):
-        encoder = ("cwebp", cwebp)
-    elif sips:
-        encoder = ("sips", sips)
-    elif ffmpeg := find_ffmpeg():
-        encoder = ("ffmpeg", ffmpeg)
-    else:
-        return unchanged("no_encoder")
-
-    out_ext = ".jpg" if encoder[0] == "sips" else ".webp"
-    key = (real_in, st.st_mtime_ns, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
-    digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
-    try:
-        cache = private_cache()
-        cleanup_cache(cache, st)
-        out_path = cache / f"skim-{digest}{out_ext}"
-        if out_path.is_symlink():
-            return unchanged("unsafe_cache")
-        if out_path.is_file():
-            dims = read_dims_fast(out_path)
-        else:
-            with tempfile.TemporaryDirectory(dir=cache) as work:
-                source = real_in
-                if encoder[0] == "cwebp" and ext not in CWEBP_DIRECT_EXTS:
-                    source = Path(work) / "source.png"
-                    run_encoder([sips, "-s", "format", "png", real_in, "--out", source], deadline)
-                    size = read_dims_fast(source)
-                target = Path(work) / ("result" + out_ext)
-                edge = None if no_resize else max_edge
-                dims = encode(encoder, source, target, size, edge, quality, deadline)
-                if not all(size):
-                    # 文件头和系统工具都无法识别尺寸时，用首次未缩放的输出测量。
-                    size = dims
-                    if not no_resize and max(size) > max_edge:
-                        dims = encode(encoder, source, target, size, edge, quality, deadline)
-                if not no_resize and max(dims) > max_edge:
-                    return unchanged("encode_failed")
-                target.chmod(0o600)
-                os.replace(target, out_path)
-        new_bytes = out_path.stat().st_size
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return unchanged("encode_failed")
-
-    if not all(dims) or (not no_resize and max(dims) > max_edge):
-        return unchanged("encode_failed")
-    # 未缩放且压缩收益不足 5% 时保留原图。
-    if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
-        return unchanged("no_gain")
-    return {
-        "changed": True,
-        "path": str(out_path),
-        "mime": MIME_BY_EXT[out_ext],
-        "encoder": encoder[0],
-        "orig_bytes": st.st_size,
-        "new_bytes": new_bytes,
-        "orig_dims": size,
-        "new_dims": dims,
-        "tier": tier,
-    }
+def _print_stats_human(info):
+    print(f"Local stats / 本地统计: {'enabled' if info['enabled'] else 'disabled (set IMGSKIM_STATS=1 to enable)'}")
+    print(f"  Total runs / 总调用: {info['total_runs']} (changed={info['changed_runs']})")
+    print(f"  Saved bytes / 累计节省: {info['saved_bytes']} bytes (orig={info['orig_bytes']}, new={info['new_bytes']})")
+    if info["by_encoder"]:
+        print(f"  By encoder / 编码器分布: {info['by_encoder']}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="imgskim",
         description="Compress large images into lightweight WebP copies for coding agents without touching originals.",
     )
-    parser.add_argument("path", help="Input image path")
-    parser.add_argument("--max-edge", type=int, default=None, help="Max long-edge pixels (default: 1280 normal / 2048 detail)")
-    parser.add_argument("--quality", type=int, default=None, help="Encoder quality 0-100 (default: 78 normal / 85 detail)")
-    parser.add_argument("--min-bytes", type=int, default=200000, help="Skip WebP/JPEG files smaller than this when no resize is needed")
+    parser.add_argument("paths", nargs="*", help="Input image file(s) or directory(ies)")
+    parser.add_argument(
+        "--max-edge",
+        type=_ranged_int(*MAX_EDGE_RANGE),
+        default=None,
+        help="Max long-edge pixels (1-65536, default: 1280 normal / 2048 detail)",
+    )
+    parser.add_argument(
+        "--quality",
+        type=_ranged_int(*QUALITY_RANGE),
+        default=None,
+        help="Encoder quality 0-100 (default: 78 normal / 85 detail)",
+    )
+    parser.add_argument(
+        "--min-bytes",
+        type=_ranged_int(*MIN_BYTES_RANGE),
+        default=200000,
+        help="Skip WebP/JPEG files smaller than this when no resize is needed",
+    )
     parser.add_argument("--no-resize", action="store_true", help="Transcode only without changing pixel dimensions")
+    parser.add_argument("--recursive", "-r", action="store_true", help="Recursively scan directories in batch mode")
+    parser.add_argument("--dry-run", action="store_true", help="Preview actions without writing files")
+    parser.add_argument("--output-dir", default=None, help="Write compressed copies to a safe directory")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
-    parser.add_argument("--version", action="version", version="%(prog)s {}".format(VERSION))
-    args = parser.parse_args()
+    parser.add_argument("--debug", action="store_true", help="Emit redacted diagnostics to stderr")
+    parser.add_argument("--doctor", action="store_true", help="Check Python, encoders, cache, and hooks")
+    parser.add_argument("--cache-status", action="store_true", help="Show private cache status")
+    parser.add_argument("--cache-clean", action="store_true", help="Explicitly remove expired managed cache files")
+    parser.add_argument(
+        "--all", dest="clean_all", action="store_true", help="With --cache-clean, remove all managed cache files"
+    )
+    parser.add_argument(
+        "--ttl-hours",
+        type=_ranged_int(1, 87600),
+        default=None,
+        help="With --cache-clean, override retention hours",
+    )
+    parser.add_argument("--stats", action="store_true", help="Show optional local aggregate savings stats")
+    parser.add_argument("--reset-stats", action="store_true", help="Reset local aggregate savings stats")
+    parser.add_argument(
+        "--init",
+        choices=("codex", "claude", "agy", "all"),
+        default=None,
+        help="Idempotently merge imgskim hooks into agent config (with backup)",
+    )
+    parser.add_argument(
+        "--uninstall",
+        choices=("codex", "claude", "agy", "all"),
+        default=None,
+        help="Remove imgskim hooks from agent config while preserving user settings",
+    )
+    parser.add_argument("--home-dir", default=None, help="Override target home directory for --init/--uninstall")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = parser.parse_args(argv)
 
-    res = slim_image(
-        args.path,
+    if args.debug:
+        os.environ["IMGSKIM_DEBUG"] = "1"
+
+    if args.doctor:
+        report = run_doctor()
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            _print_doctor_human(report)
+        return 0 if report["ok"] else 1
+
+    if args.cache_status:
+        info = cache_status()
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False))
+        else:
+            _print_cache_status_human(info)
+        return 0
+
+    if args.cache_clean:
+        try:
+            res = clean_cache_explicit(all_files=args.clean_all, ttl_hours=args.ttl_hours)
+        except PermissionError as exc:
+            print(f"Error / 错误: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(
+                f"Removed / 已清理: {res['removed_files']} files ({res['freed_bytes']} bytes), "
+                f"remaining / 剩余: {res['remaining_files']}"
+            )
+        return 0
+
+    if args.reset_stats:
+        removed = reset_stats()
+        if args.json:
+            print(json.dumps({"reset": removed}, ensure_ascii=False))
+        else:
+            print("Stats reset / 统计已重置" if removed else "No stats file / 暂无统计文件")
+        return 0
+
+    if args.stats:
+        info = read_stats()
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False))
+        else:
+            _print_stats_human(info)
+        return 0
+
+    if args.init:
+        try:
+            res = init_agent_hooks(args.init, home_dir=args.home_dir, dry_run=args.dry_run)
+        except (OSError, ValueError) as exc:
+            print(f"Error / 错误: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            for item in res:
+                action = (
+                    "would update"
+                    if item["dry_run"] and item["changed"]
+                    else ("updated" if item["changed"] else "unchanged")
+                )
+                print(f"[{item['agent']}] {action}: {item['config']}")
+        return 0
+
+    if args.uninstall:
+        try:
+            res = uninstall_agent_hooks(args.uninstall, home_dir=args.home_dir, dry_run=args.dry_run)
+        except (OSError, ValueError) as exc:
+            print(f"Error / 错误: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            for item in res:
+                action = (
+                    f"would remove {item['removed']}"
+                    if item["dry_run"] and item["changed"]
+                    else (f"removed {item['removed']}" if item["changed"] else "unchanged")
+                )
+                print(f"[{item['agent']}] {action}: {item['config']}")
+        return 0
+
+    if not args.paths:
+        parser.error("请提供输入图片路径或操作选项 / provide input path(s) or an action flag (e.g. --doctor)")
+
+    # 保持单文件调用的 stdout/JSON 完全向后兼容。
+    if len(args.paths) == 1 and not Path(args.paths[0]).is_dir():
+        res = slim_image(
+            args.paths[0],
+            max_edge=args.max_edge,
+            quality=args.quality,
+            min_bytes=args.min_bytes,
+            no_resize=args.no_resize,
+            dry_run=args.dry_run,
+            output_dir=args.output_dir,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(res["path"])
+        return 0
+
+    results = batch_slim_images(
+        args.paths,
         max_edge=args.max_edge,
         quality=args.quality,
         min_bytes=args.min_bytes,
         no_resize=args.no_resize,
+        recursive=args.recursive,
+        dry_run=args.dry_run,
+        output_dir=args.output_dir,
     )
     if args.json:
-        print(json.dumps(res, ensure_ascii=False))
+        print(json.dumps({"count": len(results), "results": results}, ensure_ascii=False))
     else:
-        print(res["path"])
+        for res in results:
+            print(res["path"])
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

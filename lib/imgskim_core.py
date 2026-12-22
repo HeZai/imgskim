@@ -1,0 +1,633 @@
+"""共享图片探测、编码执行、批量处理与环境诊断核心模块。"""
+
+import hashlib
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from imgskim_common import (
+    ENCODE_SECONDS,
+    LEGACY_ENV_MAP,
+    MAX_EDGE_RANGE,
+    MIME_BY_EXT,
+    MIN_BYTES_RANGE,
+    QUALITY_RANGE,
+    bypass,
+    cache_status,
+    cleanup_cache,
+    debug_log,
+    env_int,
+    image_limits,
+    is_env_bypassed,
+    private_cache,
+    record_stats,
+    validate_int_range,
+)
+
+VERSION = "0.1.0"
+CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+FFMPEG_DEMUXER_BY_FORMAT = {
+    "png": "png_pipe",
+    "jpeg": "mjpeg",
+    "webp": "webp_pipe",
+    "gif": "gif",
+    "bmp": "bmp_pipe",
+    "tiff": "tiff_pipe",
+}
+_HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
+_STANDARD_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+
+
+def find_executable(name, extra_dirs=_STANDARD_BIN_DIRS):
+    """统一的可执行文件查找入口，兼容精简 PATH 环境。"""
+    candidates = [shutil.which(name)]
+    for directory in extra_dirs:
+        candidates.append(os.path.join(directory, name))
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def find_cwebp():
+    """查找 cwebp 可执行文件。"""
+    return find_executable("cwebp")
+
+
+def find_sips():
+    """查找 macOS 原生 sips 可执行文件。"""
+    return find_executable("sips", extra_dirs=("/usr/bin",))
+
+
+def find_ffmpeg():
+    """查找 ffmpeg 可执行文件。"""
+    return find_executable("ffmpeg")
+
+
+def detect_image_format(path):
+    """校验文件头魔数并返回规范图片格式名称，非真实图片返回 None。"""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(32)
+    except OSError:
+        return None
+    if len(head) < 4:
+        return None
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[:2] == b"BM":
+        return "bmp"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    if len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in _HEIF_BRANDS:
+        return "heif"
+    return None
+
+
+def read_tiff_dims(f, head):
+    """读取经典 TIFF 第一个图像目录中的 ImageWidth 和 ImageLength。"""
+    order = "<" if head[:2] == b"II" else ">"
+    f.seek(struct.unpack_from(order + "I", head, 4)[0])
+    count_bytes = f.read(2)
+    if len(count_bytes) < 2:
+        return (0, 0)
+    count = struct.unpack(order + "H", count_bytes)[0]
+    dims = {}
+    for _ in range(count):
+        entry = f.read(12)
+        if len(entry) < 12:
+            break
+        tag, kind, length, value = struct.unpack(order + "HHI4s", entry)
+        if tag in (256, 257) and length == 1 and kind in (3, 4):
+            dims[tag] = struct.unpack_from(order + ("H" if kind == 3 else "I"), value)[0]
+            if len(dims) == 2:
+                return dims[256], dims[257]
+    return (0, 0)
+
+
+def read_dims_fast(path):
+    """从常见图片的文件头读取宽高，失败返回 (0, 0)。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            # PNG
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                return struct.unpack(">II", head[16:24])
+            if head[:4] in (b"II*\x00", b"MM\x00*") and len(head) >= 8:
+                return read_tiff_dims(f, head)
+            if head[:6] in (b"GIF87a", b"GIF89a") and len(head) >= 10:
+                return struct.unpack_from("<HH", head, 6)
+            if head[:2] == b"BM" and len(head) >= 26 and int.from_bytes(head[14:18], "little") >= 40:
+                width, height = struct.unpack_from("<ii", head, 18)
+                return width, abs(height)
+            # WebP
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+                chunk = head[12:16]
+                if chunk == b"VP8X":
+                    w = 1 + int.from_bytes(head[24:27], "little")
+                    h = 1 + int.from_bytes(head[27:30], "little")
+                    return (w, h)
+                if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+                    w, h = struct.unpack("<HH", head[26:30])
+                    return (w & 0x3FFF, h & 0x3FFF)
+                if chunk == b"VP8L" and head[20:21] == b"\x2f":
+                    bits = struct.unpack("<I", head[21:25])[0]
+                    return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+            # JPEG
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    marker_prefix = f.read(1)
+                    if not marker_prefix:
+                        break
+                    if marker_prefix != b"\xff":
+                        continue
+                    marker = f.read(1)
+                    while marker == b"\xff":
+                        marker = f.read(1)
+                    if not marker:
+                        break
+                    m = marker[0]
+                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
+                        continue
+                    seg_len_b = f.read(2)
+                    if len(seg_len_b) < 2:
+                        break
+                    seg_len = struct.unpack(">H", seg_len_b)[0]
+                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        sof = f.read(5)
+                        if len(sof) == 5:
+                            h, w = struct.unpack(">HH", sof[1:5])
+                            return (w, h)
+                        break
+                    f.seek(max(0, seg_len - 2), 1)
+    except (OSError, ValueError, struct.error):
+        pass
+    return (0, 0)
+
+
+def read_dims(path, deadline):
+    """优先从文件头读取图片尺寸，必要时回退 macOS sips。"""
+    w, h = read_dims_fast(path)
+    if w > 0 and h > 0:
+        return (w, h)
+    # 兜底调用 macOS 原生 sips 识别 HEIC/TIFF 等格式
+    sips = find_sips()
+    if sips:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            return (0, 0)
+        try:
+            out = subprocess.check_output(
+                [sips, "-g", "pixelWidth", "-g", "pixelHeight", path],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=min(5, remaining),
+            )
+            rw = rh = 0
+            for line in out.splitlines():
+                if "pixelWidth:" in line:
+                    rw = int(line.split(":")[1].strip())
+                elif "pixelHeight:" in line:
+                    rh = int(line.split(":")[1].strip())
+            return (rw, rh)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return (0, 0)
+
+
+def run_encoder(cmd, deadline):
+    """在剩余时间预算内执行外部编码器子进程。"""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        raise subprocess.TimeoutExpired(cmd, 0)
+    subprocess.run(
+        cmd,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=remaining,
+    )
+
+
+def build_ffmpeg_command(executable, source, target, fmt, size, max_edge, quality):
+    """构造受限的 FFmpeg 命令：仅允许本地文件协议与明确的图片解复用器。"""
+    demuxer = FFMPEG_DEMUXER_BY_FORMAT.get(fmt)
+    if not demuxer:
+        raise ValueError(f"FFmpeg 不支持的受限图片格式：{fmt}")
+    cmd = [
+        executable,
+        "-nostdin",
+        "-y",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        demuxer,
+        "-i",
+        os.fspath(source),
+    ]
+    resize = max_edge is not None and all(size) and max(size) > max_edge
+    if resize:
+        vf = f"scale='min({max_edge},iw)':'min({max_edge},ih)':force_original_aspect_ratio=decrease"
+        cmd += ["-vf", vf]
+    cmd += ["-quality", str(quality), "-frames:v", "1", os.fspath(target)]
+    return cmd
+
+
+def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_format=None):
+    """调用选定编码器执行转码，并验证输出图片尺寸。"""
+    name, executable = encoder
+    width, height = size
+    resize = max_edge is not None and all(size) and max(size) > max_edge
+    if name == "cwebp":
+        cmd = [executable, "-quiet", "-q", str(quality), "-m", "4"]
+        if resize:
+            cmd += ["-resize", str(max_edge), "0"] if width >= height else ["-resize", "0", str(max_edge)]
+        cmd += [os.fspath(source), "-o", os.fspath(target)]
+    elif name == "sips":
+        cmd = [executable]
+        if resize:
+            cmd += ["-Z", str(max_edge)]
+        cmd += [
+            "-s",
+            "format",
+            "jpeg",
+            "-s",
+            "formatOptions",
+            str(quality),
+            os.fspath(source),
+            "--out",
+            os.fspath(target),
+        ]
+    else:
+        fmt = img_format or detect_image_format(source)
+        cmd = build_ffmpeg_command(executable, source, target, fmt, size, max_edge, quality)
+    run_encoder(cmd, deadline)
+    dims = read_dims_fast(target)
+    if not all(dims):
+        raise ValueError("无法识别编码结果的尺寸")
+    return dims
+
+
+def _select_encoder(ext, img_format):
+    """根据当前平台可用编码器与图片格式选择最优编码器。"""
+    sips = find_sips()
+    cwebp = find_cwebp()
+    ffmpeg = find_ffmpeg()
+    if cwebp and (ext in CWEBP_DIRECT_EXTS or sips):
+        return ("cwebp", cwebp), None
+    if sips:
+        return ("sips", sips), None
+    if ffmpeg:
+        if img_format in FFMPEG_DEMUXER_BY_FORMAT:
+            return ("ffmpeg", ffmpeg), None
+        return None, "unsupported_format"
+    if cwebp:
+        # 存在 cwebp 但缺少 sips/ffmpeg 处理非直出格式（如 Linux 下的 GIF/BMP/HEIC）
+        return None, "unsupported_format"
+    return None, "no_encoder"
+
+
+def _resolve_output_target(output_dir, in_path, real_in, out_ext):
+    """为 --output-dir 生成安全的目标输出路径，确保不覆盖原图且不跟随目录软链接。"""
+    out_dir = Path(output_dir).expanduser().absolute()
+    if out_dir.is_symlink():
+        raise PermissionError(f"输出目录不能为软链接：{out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        raise PermissionError(f"无效的输出目录：{out_dir}")
+    stem = Path(in_path).stem
+    candidate = out_dir / f"{stem}{out_ext}"
+    if candidate.is_symlink():
+        raise PermissionError(f"输出目标不能为软链接：{candidate}")
+    if candidate.exists():
+        try:
+            if os.path.samefile(candidate, real_in):
+                raise PermissionError("拒绝覆盖原始图片文件")
+        except OSError:
+            pass
+    elif os.path.realpath(candidate) == real_in:
+        raise PermissionError("拒绝覆盖原始图片文件")
+    return candidate
+
+
+def slim_image(
+    in_path,
+    max_edge=None,
+    quality=None,
+    min_bytes=200000,
+    no_resize=False,
+    *,
+    deadline=None,
+    dry_run=False,
+    output_dir=None,
+    cache_dir=None,
+    skip_cleanup=False,
+):
+    """压缩单张图片到私有缓存或指定安全输出目录，原文件零改动。"""
+    validate_int_range(max_edge, "max_edge", min_value=MAX_EDGE_RANGE[0], max_value=MAX_EDGE_RANGE[1])
+    validate_int_range(quality, "quality", min_value=QUALITY_RANGE[0], max_value=QUALITY_RANGE[1])
+    validate_int_range(min_bytes, "min_bytes", min_value=MIN_BYTES_RANGE[0], max_value=MIN_BYTES_RANGE[1])
+
+    real_in = os.path.realpath(in_path)
+    ext = os.path.splitext(real_in)[1].lower()
+    mime = MIME_BY_EXT.get(ext, "application/octet-stream")
+    original = {}
+
+    def unchanged(reason, **extra):
+        res = {"changed": False, "path": in_path, "mime": mime, "reason": reason, **original, **extra}
+        debug_log("slim_unchanged", path=in_path, reason=reason)
+        if not dry_run:
+            record_stats(res)
+        return res
+
+    if not os.path.isfile(real_in):
+        return unchanged("missing")
+    if ext not in MIME_BY_EXT:
+        return unchanged("not_image")
+    if is_env_bypassed():
+        return unchanged("env_bypass")
+    if bypass(in_path):
+        return unchanged("orig_bypass")
+
+    img_format = detect_image_format(real_in)
+    if img_format is None:
+        return unchanged("invalid_image")
+
+    tier, default_edge, default_quality = image_limits(in_path)
+    if max_edge is None:
+        max_edge = default_edge
+    if quality is None:
+        quality = default_quality
+
+    if deadline is None:
+        budget = min(
+            ENCODE_SECONDS,
+            env_int("_IMGSKIM_ENCODE_SECONDS", ENCODE_SECONDS, min_value=1, max_value=300),
+        )
+        deadline = time.monotonic() + budget
+    elif deadline <= time.monotonic():
+        return unchanged("timeout")
+
+    try:
+        st = os.stat(real_in)
+    except OSError:
+        return unchanged("missing")
+    if not stat.S_ISREG(st.st_mode):
+        return unchanged("not_image")
+
+    size = read_dims(real_in, deadline)
+    original = {"orig_bytes": st.st_size, "new_bytes": st.st_size, "orig_dims": size, "new_dims": size}
+
+    if st.st_size <= min_bytes and ext in (".webp", ".jpg", ".jpeg"):
+        if no_resize or (all(size) and max(size) <= max_edge):
+            return unchanged("already_small")
+
+    encoder, err_reason = _select_encoder(ext, img_format)
+    if not encoder:
+        return unchanged(err_reason)
+
+    out_ext = ".jpg" if encoder[0] == "sips" else ".webp"
+
+    if dry_run:
+        return {
+            "changed": False,
+            "dry_run": True,
+            "would_encode": True,
+            "path": in_path,
+            "mime": MIME_BY_EXT[out_ext],
+            "encoder": encoder[0],
+            "tier": tier,
+            "max_edge": max_edge,
+            "quality": quality,
+            **original,
+        }
+
+    key = (real_in, st.st_mtime_ns, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
+    digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
+    sips = find_sips()
+    try:
+        cache = private_cache(cache_dir=cache_dir)
+        if not skip_cleanup:
+            cleanup_cache(cache, st)
+        if output_dir is not None:
+            out_path = _resolve_output_target(output_dir, in_path, real_in, out_ext)
+            use_cache_hit = False
+        else:
+            out_path = cache / f"skim-{digest}{out_ext}"
+            if out_path.is_symlink():
+                return unchanged("unsafe_cache")
+            use_cache_hit = out_path.is_file()
+
+        if use_cache_hit:
+            dims = read_dims_fast(out_path)
+        else:
+            work_parent = out_path.parent if output_dir is not None else cache
+            with tempfile.TemporaryDirectory(dir=work_parent) as work:
+                source = real_in
+                if encoder[0] == "cwebp" and ext not in CWEBP_DIRECT_EXTS:
+                    source = Path(work) / "source.png"
+                    run_encoder([sips, "-s", "format", "png", real_in, "--out", os.fspath(source)], deadline)
+                    size = read_dims_fast(source)
+                target = Path(work) / ("result" + out_ext)
+                edge = None if no_resize else max_edge
+                dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
+                if not all(size):
+                    # 文件头和系统工具都无法识别尺寸时，用首次未缩放的输出测量。
+                    size = dims
+                    if not no_resize and max(size) > max_edge:
+                        dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
+                if not no_resize and max(dims) > max_edge:
+                    return unchanged("encode_failed")
+                target.chmod(0o600)
+                os.replace(target, out_path)
+        new_bytes = out_path.stat().st_size
+    except PermissionError:
+        return unchanged("unsafe_cache")
+    except subprocess.TimeoutExpired:
+        return unchanged("timeout")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return unchanged("encode_failed")
+
+    if not all(dims) or (not no_resize and max(dims) > max_edge):
+        return unchanged("encode_failed")
+    # 未缩放且压缩收益不足 5% 时保留原图。
+    if (no_resize or max(size) <= max_edge) and new_bytes >= int(st.st_size * 0.95):
+        if output_dir is not None:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return unchanged("no_gain")
+
+    res = {
+        "changed": True,
+        "path": str(out_path),
+        "mime": MIME_BY_EXT[out_ext],
+        "encoder": encoder[0],
+        "orig_bytes": st.st_size,
+        "new_bytes": new_bytes,
+        "orig_dims": size,
+        "new_dims": dims,
+        "tier": tier,
+    }
+    debug_log("slim_changed", path=in_path, encoder=encoder[0], orig_bytes=st.st_size, new_bytes=new_bytes)
+    record_stats(res, cache=cache)
+    return res
+
+
+def collect_image_inputs(paths, *, recursive=False):
+    """展开文件与目录参数为有序的图片文件路径列表（遍历目录时跳过软链接）。"""
+    collected = []
+    for item in paths:
+        p = Path(item)
+        if p.is_dir() and not p.is_symlink():
+            if recursive:
+                for root, dirs, files in os.walk(p, followlinks=False):
+                    dirs.sort()
+                    for name in sorted(files):
+                        cand = Path(root) / name
+                        if cand.is_symlink():
+                            continue
+                        if cand.suffix.lower() in MIME_BY_EXT:
+                            collected.append(str(cand))
+            else:
+                for entry in sorted(p.iterdir(), key=lambda x: x.name):
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    if entry.suffix.lower() in MIME_BY_EXT:
+                        collected.append(str(entry))
+        else:
+            collected.append(str(item))
+    return collected
+
+
+def batch_slim_images(
+    paths,
+    *,
+    max_edge=None,
+    quality=None,
+    min_bytes=200000,
+    no_resize=False,
+    recursive=False,
+    dry_run=False,
+    output_dir=None,
+):
+    """批量处理多个文件或目录，每批最多触发一次缓存清理。"""
+    files = collect_image_inputs(paths, recursive=recursive)
+    results = []
+    for idx, file_path in enumerate(files):
+        res = slim_image(
+            file_path,
+            max_edge=max_edge,
+            quality=quality,
+            min_bytes=min_bytes,
+            no_resize=no_resize,
+            dry_run=dry_run,
+            output_dir=output_dir,
+            skip_cleanup=(idx > 0),
+        )
+        results.append(res)
+    return results
+
+
+def run_doctor(repo_root=None):
+    """检查 Python 版本、编码器、缓存目录、Hook 权限与环境变量配置。"""
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[1]
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok = sys.version_info >= (3, 9)
+
+    cwebp = find_cwebp()
+    sips = find_sips()
+    ffmpeg = find_ffmpeg()
+
+    encoders = {
+        "cwebp": {"available": bool(cwebp), "path": cwebp, "formats": sorted(CWEBP_DIRECT_EXTS)},
+        "sips": {"available": bool(sips), "path": sips, "formats": sorted(MIME_BY_EXT.keys())},
+        "ffmpeg": {
+            "available": bool(ffmpeg),
+            "path": ffmpeg,
+            "formats": [f".{k}" for k in sorted(FFMPEG_DEMUXER_BY_FORMAT.keys())],
+        },
+    }
+
+    cache_info = cache_status()
+    warnings = []
+    if not py_ok:
+        warnings.append("Python 版本低于 3.9 / Python version is below 3.9")
+    if not (cwebp or sips or ffmpeg):
+        warnings.append("未找到可用编码器（cwebp/sips/ffmpeg） / No encoder found (cwebp/sips/ffmpeg)")
+    elif not cwebp and not sips and ffmpeg:
+        warnings.append(
+            "仅检测到 ffmpeg：HEIC/HEIF 在 Linux 上不受支持，建议安装 cwebp / Only ffmpeg detected; install cwebp"
+        )
+    if cache_info.get("unsafe"):
+        warnings.append("缓存目录权限或属主不安全 / Cache directory permissions or ownership are unsafe")
+
+    env_issues = []
+    int_checks = (
+        ("IMGSKIM_MAX_EDGE", MAX_EDGE_RANGE),
+        ("IMGSKIM_DETAIL_MAX_EDGE", MAX_EDGE_RANGE),
+        ("IMGSKIM_QUALITY", QUALITY_RANGE),
+        ("IMGSKIM_DETAIL_QUALITY", QUALITY_RANGE),
+        ("IMGSKIM_MCP_MIN_B64", MIN_BYTES_RANGE),
+        ("IMGSKIM_CACHE_TTL_HOURS", (1, 87600)),
+    )
+    for var, (low, high) in int_checks:
+        raw = os.environ.get(var)
+        if raw is not None and raw.strip():
+            try:
+                val = int(raw.strip())
+                if val < low or val > high:
+                    env_issues.append(f"{var}={raw} 超出范围 [{low}, {high}] / out of range [{low}, {high}]")
+            except ValueError:
+                env_issues.append(f"{var}={raw} 非整数 / not an integer")
+
+    deprecated_env = []
+    for old_var, new_var in LEGACY_ENV_MAP.items():
+        if os.environ.get(old_var) is not None:
+            deprecated_env.append(f"{old_var} -> {new_var}")
+
+    hooks = [
+        "bin/imgskim",
+        "hooks/codex/shrink_view_image.py",
+        "hooks/claude/shrink_read_image.py",
+        "hooks/claude/shrink_mcp_image.py",
+        "hooks/shared/guard_fullpage.py",
+        "hooks/agy/image_guard.py",
+    ]
+    hook_checks = {}
+    for rel in hooks:
+        full = root / rel
+        hook_checks[rel] = {
+            "exists": full.is_file(),
+            "executable": os.access(full, os.X_OK) if full.is_file() else False,
+        }
+
+    ok = py_ok and bool(cwebp or sips or ffmpeg) and not cache_info.get("unsafe") and not env_issues
+    return {
+        "ok": ok,
+        "version": VERSION,
+        "platform": sys.platform,
+        "python": {"version": py_ver, "ok": py_ok},
+        "encoders": encoders,
+        "cache": cache_info,
+        "hooks": hook_checks,
+        "env_issues": env_issues,
+        "deprecated_env": deprecated_env,
+        "warnings": warnings,
+    }

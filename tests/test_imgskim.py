@@ -31,15 +31,24 @@ def png(width=1600, height=180):
 
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     pixels = (b"\0" + b"\x10\x80\xf0" * width) * height
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b"")
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b"")
+    )
 
 
 def tiff():
     pixels = b"\x10\x80\xf0" * 1600 * 200
     entries = [
-        (256, 4, 1, 1600), (257, 4, 1, 200), (258, 3, 3, 134), (259, 3, 1, 1),
-        (262, 3, 1, 2), (273, 4, 1, 140), (277, 3, 1, 3), (278, 4, 1, 200),
-        (279, 4, 1, len(pixels)), (284, 3, 1, 1),
+        (256, 4, 1, 1600),
+        (257, 4, 1, 200),
+        (258, 3, 3, 134),
+        (259, 3, 1, 1),
+        (262, 3, 1, 2),
+        (273, 4, 1, 140),
+        (277, 3, 1, 3),
+        (278, 4, 1, 200),
+        (279, 4, 1, len(pixels)),
+        (284, 3, 1, 1),
     ]
     header = b"II" + struct.pack("<HIH", 42, 8, len(entries))
     return header + b"".join(struct.pack("<HHII", *e) for e in entries) + struct.pack("<IHHH", 0, 8, 8, 8) + pixels
@@ -51,8 +60,13 @@ def b64(data):
 
 def invoke(script, *args, payload=None, **env):
     result = subprocess.run(
-        [script, *args], input=json.dumps(payload), env={**os.environ, **env},
-        text=True, capture_output=True, timeout=25, check=True,
+        [script, *args],
+        input=json.dumps(payload),
+        env={**os.environ, **env},
+        text=True,
+        capture_output=True,
+        timeout=25,
+        check=True,
     )
     return json.loads(result.stdout) if result.stdout else {}
 
@@ -62,10 +76,17 @@ class ImgskimTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="isk-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        env = patch.dict(os.environ, {
-            "HOME": temp.name, "TMPDIR": temp.name, "PATH": os.environ["PATH"],
-            "IMGSKIM_CACHE_DIR": str(self.root / "cache"), "PYTHONDONTWRITEBYTECODE": "1",
-        }, clear=True)
+        env = patch.dict(
+            os.environ,
+            {
+                "HOME": temp.name,
+                "TMPDIR": temp.name,
+                "PATH": os.environ["PATH"],
+                "IMGSKIM_CACHE_DIR": str(self.root / "cache"),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            clear=True,
+        )
         env.start()
         self.addCleanup(env.stop)
         self.source = self.root / "frame.png"
@@ -175,7 +196,12 @@ class ImgskimTests(unittest.TestCase):
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
     def test_read_replaces_only_authorized_response(self):
         raw = png()
-        file = {"type": "image/png", "base64": b64(raw), "originalSize": len(raw), "dimensions": {"originalWidth": 3200}}
+        file = {
+            "type": "image/png",
+            "base64": b64(raw),
+            "originalSize": len(raw),
+            "dimensions": {"originalWidth": 3200},
+        }
         payload = {
             "tool_input": {"file_path": str(self.root / "absent.png")},
             "tool_response": {"type": "image", "file": file},
@@ -224,8 +250,9 @@ class ImgskimTests(unittest.TestCase):
 
     def test_offload_write_failure_never_returns_base64(self):
         block = {"type": "image", "data": b64(png(8, 8)), "mimeType": "image/png"}
-        result = invoke(MCP, payload={"tool_response": [block]}, IMGSKIM_MCP_MODE="offload",
-                        IMGSKIM_CACHE_DIR=str(self.source))
+        result = invoke(
+            MCP, payload={"tool_response": [block]}, IMGSKIM_MCP_MODE="offload", IMGSKIM_CACHE_DIR=str(self.source)
+        )
         output = result["hookSpecificOutput"]["updatedToolOutput"][0]
         self.assertEqual(output["type"], "text")
         self.assertIn("落盘失败", output["text"])
@@ -259,4 +286,6 @@ class ImgskimTests(unittest.TestCase):
                         self.assertEqual(event, "PostToolUse")
                     for hook in group["hooks"]:
                         command = hook["command"].replace("/path/to/imgskim", str(repo))
-                        subprocess.run(["/bin/sh", "-c", command], input="{}", text=True, capture_output=True, check=True)
+                        subprocess.run(
+                            ["/bin/sh", "-c", command], input="{}", text=True, capture_output=True, check=True
+                        )

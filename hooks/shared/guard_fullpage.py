@@ -5,7 +5,9 @@ import json
 import os
 import sys
 
-ACTION = (os.environ.get("IMGSKIM_FULLPAGE_ACTION") or os.environ.get("AGENT_FULLPAGE_ACTION") or "block").strip().lower()
+ACTION = (
+    (os.environ.get("IMGSKIM_FULLPAGE_ACTION") or os.environ.get("AGENT_FULLPAGE_ACTION") or "block").strip().lower()
+)
 
 REASON = (
     "Blocked inline fullPage screenshot: tall full-page captures blur after downscaling and inflate multi-turn replay traffic. "
@@ -30,7 +32,9 @@ def is_truthy(val):
 def main():
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except (ValueError, OSError):
+        return
+    if not isinstance(payload, dict):
         return
 
     tool_input = payload.get("tool_input")

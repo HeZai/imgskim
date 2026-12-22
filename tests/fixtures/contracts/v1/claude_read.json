@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0",
+  "agent": "claude_read",
+  "hook": "hooks/claude/shrink_read_image.py",
+  "source": "Claude Code PostToolUse hook protocol (Read tool image response)",
+  "cases": [
+    {
+      "name": "unknown_mime_passes_through",
+      "input": {
+        "tool_input": {
+          "file_path": "diagram.svg"
+        },
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/svg+xml",
+            "base64": "PHN2Zz48L3N2Zz4="
+          }
+        }
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "malformed_dimensions_degrades_safely",
+      "requires_webp": true,
+      "input": {
+        "tool_input": {
+          "file_path": "shot.png"
+        },
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/png",
+            "base64": "{{PNG_B64}}",
+            "dimensions": "corrupted"
+          }
+        }
+      },
+      "expect_event": "PostToolUse",
+      "expect_mime": "image/webp"
+    },
+    {
+      "name": "non_dict_payload_degrades_safely",
+      "input": [1, 2, 3],
+      "expect_empty": true
+    },
+    {
+      "name": "small_webp_with_trusted_dims_skips_fast",
+      "input": {
+        "tool_input": {
+          "file_path": "thumb.webp"
+        },
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/webp",
+            "base64": "not-even-decoded",
+            "originalSize": 12000,
+            "dimensions": {
+              "originalWidth": 640,
+              "originalHeight": 480
+            }
+          }
+        }
+      },
+      "expect_empty": true
+    }
+  ]
+}

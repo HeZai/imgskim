@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/agy/image_guard.py\"",
+            "command": "python3 \"/path/to/imgskim/hooks/agy/image_guard.py\"",
             "timeout": 5
           }
         ]

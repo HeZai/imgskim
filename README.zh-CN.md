@@ -23,16 +23,28 @@ Prompt Caching 只省 Token 费用，不省上行流量。无状态 HTTP 重放�
 
 > **多轮重放测算（30 轮对话引入 10 张图 = 255 次无状态重传）：**裸传 Retina PNG `~1.0 GB` → `1280px` WebP `~40 MB`（**-96%**）→ 叠加 Subagent 隔离 `~4.8 MB`（**直降 212 倍**）。
 
-## 包含组件
+## 包含组件与各 Agent Hook 支持范围
 
-| 组件 | 适用端 | 作用 |
+不同 Agent 上游协议支持的 Hook 能力不同，`imgskim` 仅在上游协议明确支持的范围内对齐：
+
+| 组件 | 适用端与协议范围 | 作用 |
 | :--- | :--- | :--- |
-| `bin/imgskim` | 共享核心 CLI | 将大图转为私有缓存副本，保留原图。优先使用 `cwebp`，可回退到 macOS `sips` JPEG 或 `ffmpeg` WebP。[缓存自动清理](#缓存清理)默认关闭。 |
-| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` | 拦截 `view_image`，将大图路径重写为轻量 WebP 副本。 |
-| `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse` | 只压缩 `Read` 已获准返回的图片，保留原路径的权限检查。 |
-| `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse` | 通过 `updatedToolOutput` 压缩 MCP 返回的大 Base64 图片；`computer` 类工具自动 `--no-resize` 防止点击坐标偏移。 |
-| `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | 阻止未传落盘路径（`filePath`/`filename`）的内联 `fullPage` 整页截图。 |
-| `hooks/agy/image_guard.py` | Antigravity `PreToolUse` | `read_file` 未显式指定 `MediaResolution` 时默认设为 `low`（命中细节关键词设为 `medium`）；显式指定 `medium`/`high` 永远放行。 |
+| `bin/imgskim` | 共享核心 CLI（`lib/imgskim_core.py`） | 支持单文件与批量/目录压缩、`--dry-run`、安全 `--output-dir`、`--doctor`、`--cache-status`/`--cache-clean`、`--stats` 及 `--init`/`--uninstall`，原图零改动。 |
+| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse`（`view_image`） | 仅对 `cwd` 内的规范化普通本地图片转码，合法改写保持 `permissionDecision: "allow"` 与 `updatedInput` 配对；远程 URL、`review_only`、越界或软链接越界、无法判定 `cwd` 时直接放行交由原工具授权。 |
+| `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse`（`Read`） | 只压缩 `Read` 已获准返回的图片，不重新读取磁盘原文件；先校验 MIME，对含可信尺寸的小 JPEG/WebP 快速跳过。 |
+| `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse`（MCP） | 通过 `updatedToolOutput` 压缩 MCP 返回的 Base64 图片，多图支持有界并发（保序、共享总预算、单图失败回退）；`computer` 类工具自动 `--no-resize` 保持点击坐标不变。 |
+| `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | 阻止（或提醒）未传落盘路径（`filePath`/`filename`）的内联 `fullPage` 整页截图。 |
+| `hooks/agy/image_guard.py` | Antigravity `PreToolUse`（`read_file`/`view_file`） | 未显式指定 `MediaResolution` 时设为 `low`（命中细节关键词设为 `medium`），保留其余 `ImageOptions` 字段、`.orig.` 与软链接规则及显式分辨率。（AGY 不支持 PostToolUse 图片内容改写。） |
+
+## 编码器支持与 Linux 回退说明
+
+| 编码器 | 输出格式 | 直接支持的输入格式 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `cwebp`（推荐） | `.webp` | PNG、JPEG、WebP、TIFF | 速度最快、体积最小；可通过 `brew install webp` 或 `apt install webp` 安装。 |
+| `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | macOS 缺 `cwebp` 时的自动回退，也用于预解码 HEIC/GIF/BMP。 |
+| `ffmpeg`（Linux/macOS 回退） | `.webp` | PNG、JPEG、WebP、GIF、BMP、TIFF | 先校验图片头魔数，再以 `-nostdin -protocol_whitelist file` 和显式图片解复用器调用，仅允许本地图片输入。 |
+
+> **Linux 说明：** Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP/TIFF，`ffmpeg` 可补充处理 GIF/BMP；HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
 
 ## 快速开始
 
@@ -53,49 +65,113 @@ git clone https://github.com/HeZai/imgskim.git ~/app/imgskim
 ~/app/imgskim/scripts/install.sh
 ```
 
-3. **启用 Hooks**：将 [`examples/`](./examples/) 中对应的配置片段合并到本机配置（将其中的 `/path/to/imgskim` 替换为实际路径）：
+`install.sh` 会检测 Python 3.9+ 与 `PATH`，不覆盖已有文件/链接，并支持 `--dry-run`、`--uninstall` 与可选 `--init codex|claude|agy|all`。
+
+3. **启用 Hooks** — 可使用内置命令预览并幂等合并（自动创建 `.bak.*` 备份，不覆盖已有用户配置）：
+
+```bash
+imgskim --init all --dry-run
+imgskim --init all
+# 如需仅卸载 imgskim 管理的 Hook：
+imgskim --uninstall all --dry-run
+```
+
+或手动将 [`examples/`](./examples/) 中对应的配置片段合并到本机配置（将其中的 `/path/to/imgskim` 替换为实际路径）：
 
 - **Codex**：`~/.codex/hooks.json` ← [`examples/codex-hooks.json`](./examples/codex-hooks.json)
 - **Claude Code**：`~/.claude/settings.json` ← [`examples/claude-settings-hooks.json`](./examples/claude-settings-hooks.json)
 - **Antigravity**：`~/.gemini/config/hooks.json` ← [`examples/agy-hooks.json`](./examples/agy-hooks.json)
-- **Chrome DevTools MCP**（推荐搭配使用）：参考 [`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)，直接从源头输出 `1280×720` WebP。
+- **Chrome DevTools MCP**（推荐搭配使用）：[`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)
 
-完成后重启或新开 Agent 会话生效。
+4. **环境自检：**
+
+```bash
+imgskim --doctor
+```
+
+## CLI 常用用法
+
+```bash
+# 单文件压缩（stdout 输出路径，--json 输出结构化结果，保持完全兼容）
+imgskim screenshot.png
+imgskim screenshot.png --json
+
+# 批量文件/目录、dry-run 预览与安全输出目录
+imgskim ./screenshots --recursive --dry-run --json
+imgskim ./screenshots --output-dir ./slim-out
+
+# 诊断与缓存管理
+imgskim --doctor --json
+imgskim --cache-status
+imgskim --cache-clean          # 仅清理过期的受管缓存文件
+imgskim --cache-clean --all    # 清理全部受管的 skim-/mcp- 缓存文件
+
+# 可选本地聚合节省统计（默认关闭；不记录路径、图像，无任何外传）
+IMGSKIM_STATS=1 imgskim screenshot.png
+imgskim --stats
+imgskim --reset-stats
+```
 
 ## 配置与旁路
 
-- **单文件跳过压缩**：文件名包含 `.orig.`（如 `frame.orig.png`）即可原图直出。
-- **细节保留档（`2048px, q85`）**：路径包含 `contact, sheet, grid, sprite, review, delivery, compare, diff` 时自动放宽尺寸与画质，保留多宫格拼图和对比图细节。
-- **常用环境变量**：
+- **单文件跳过压缩**：文件名（含软链接目标）包含 `.orig.`（如 `frame.orig.png`）即可原图直出。
+- **临时全局旁路**：设置 `IMGSKIM_BYPASS=1`。
+- **细节保留档（`2048px, q85`）**：按词边界匹配 `contact, sheet, grid, sprite, review, delivery, compare, diff`（`preview.png` 不会误匹配 `review`）。
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `IMGSKIM_MAX_EDGE` / `IMGSKIM_QUALITY` | `1280` / `78` | 普通档最大长边与编码质量 |
+| `IMGSKIM_MAX_EDGE` / `IMGSKIM_QUALITY` | `1280` / `78` | 普通档最大长边（`1..65536`）与编码质量（`0..100`） |
 | `IMGSKIM_DETAIL_MAX_EDGE` / `IMGSKIM_DETAIL_QUALITY` | `2048` / `85` | 细节/拼图档最大长边与编码质量 |
+| `IMGSKIM_DETAIL_KEYWORDS` | *(默认列表)* | 覆盖细节档关键词（逗号分隔） |
+| `IMGSKIM_AGY_MEDIUM_KEYWORDS` | *(默认列表)* | 独立覆盖 AGY `medium` 档关键词 |
 | `IMGSKIM_EXTRA_KEYWORDS` | *(空)* | 逗号分隔的额外细节关键词（同时作用于细节档与 AGY `medium`） |
-| `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时将每张 MCP 图片替换为落盘路径。小图、编码失败或压缩无收益时保存原始字节。落盘失败时返回错误提示 |
+| `IMGSKIM_BYPASS` | `0` | 设为 `1` 时临时旁路 CLI 与 Hook 压缩 |
+| `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时将每张 MCP 图片落盘到私有文件（`0600`） |
+| `IMGSKIM_MCP_MIN_B64` | `180000` | MCP 图片触发压缩的最小 Base64 长度 |
+| `IMGSKIM_MCP_CONCURRENCY` | `4` | MCP 多图有界并发数（`1..8`） |
 | `IMGSKIM_FULLPAGE_ACTION` | `block` | 设为 `warn` 时对内联 `fullPage` 仅提醒不拦截 |
+| `IMGSKIM_BIN` | *(进程内复用)* | 显式指定外部 `imgskim` 可执行文件以覆盖默认进程内复用 |
+| `IMGSKIM_DEBUG` | `0` | 设为 `1`（或传 `--debug`）向 `stderr` 输出脱敏诊断日志 |
+| `IMGSKIM_STATS` | `0` | 设为 `1` 时开启本地聚合节省统计（默认不采集） |
+
+### 旧环境变量迁移（保持向后兼容）
+
+以下旧变量仍完全兼容，并在 `imgskim --doctor` 中给出迁移提示：
+
+| 旧环境变量 | 新环境变量 |
+| :--- | :--- |
+| `CLAUDE_MCP_IMG_MIN_B64` | `IMGSKIM_MCP_MIN_B64` |
+| `CLAUDE_MCP_IMG_MODE` | `IMGSKIM_MCP_MODE` |
+| `AGENT_FULLPAGE_ACTION` | `IMGSKIM_FULLPAGE_ACTION` |
 
 ## 缓存清理
 
-**自动清理默认关闭。** CLI 和 Codex 生成的压缩副本、Claude MCP 的 `offload` 文件都保存在当前用户的私有目录中。目录权限为 `0700`，文件权限为 `0600`。Claude 内联转码的临时文件会在本次调用结束时释放。
+**自动清理默认关闭。** 默认情况下，缓存保存在当前用户的私有缓存根目录（优先 `XDG_CACHE_HOME`、`~/Library/Caches` 或 `~/.cache`，不可用时回退系统临时目录）下的 `imgskim-<UID>/`，目录权限 `0700`、文件权限 `0600`（非 POSIX 环境自动安全降级）。可通过 `IMGSKIM_CACHE_DIR` 指定自定义父目录。
 
 | 环境变量 | 默认值 | 作用 |
 | :--- | :--- | :--- |
 | `IMGSKIM_CACHE_CLEANUP` | `0` | 设为 `1` 启用自动清理 |
-| `IMGSKIM_CACHE_TTL_HOURS` | `24` | 保留小时数，须为正整数。无效值会跳过清理。单独设置时长不会开启清理 |
-| `IMGSKIM_CACHE_DIR` | 系统临时目录 | 缓存父目录，实际文件位于其下的 `imgskim-<UID>/` |
+| `IMGSKIM_CACHE_TTL_HOURS` | `24` | 保留小时数（正整数） |
+| `IMGSKIM_CACHE_SCAN_LIMIT` | `256` | 单次自动清理最多扫描的目录项数（通过游标跨次续扫） |
+| `IMGSKIM_CACHE_DIR` | 用户私有缓存根目录 | 自定义缓存父目录，实际目录为其下的 `imgskim-<UID>/` |
 
-以下配置会启用自动清理，保留最近 72 小时的文件。
+自动清理每次最多扫描 `IMGSKIM_CACHE_SCAN_LIMIT` 个条目、删除最多 50 个过期的 `skim-` / `mcp-` 受管普通文件，并通过游标保证大目录下后续调用持续推进；MCP 多图落盘每批只清理一次。绝不触碰原图、无关文件、符号链接与子目录。
+
+## 本地开发、代码检查与 Pre-commit
 
 ```bash
-export IMGSKIM_CACHE_CLEANUP=1
-export IMGSKIM_CACHE_TTL_HOURS=72
+# 运行完整单测与三端契约测试
+python3 -m unittest discover -s tests -v
+
+# 运行 Ruff 检查与格式校验（pyproject.toml 已适配无后缀的 bin/imgskim）
+ruff check . bin/imgskim
+ruff format --check . bin/imgskim
+
+# 可选：启用本地 pre-commit 钩子
+pre-commit install
 ```
 
-在启动 CLI 或 Agent 的环境中设置这些变量。每次查询压缩缓存或保存 `offload` 图片时，程序按文件修改时间清理最多 50 个过期文件，无需后台任务。它只处理专用目录中符合命名规则的 `skim-` 和 `mcp-` 普通文件，跳过当前输入、符号链接和子目录。
-
-清理后，先前返回的路径可能失效。系统也可能独立清理临时目录，长期需要的图片请另行保存。
+发布流程与建议的 `main` 分支保护规则请参见 [docs/RELEASING.md](./docs/RELEASING.md)。
 
 ## 开源协议
 

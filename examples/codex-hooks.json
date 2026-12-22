@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/codex/shrink_view_image.py\"",
+            "command": "python3 \"/path/to/imgskim/hooks/codex/shrink_view_image.py\"",
             "timeout": 20,
             "statusMessage": "Compressing image to WebP"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
+            "command": "python3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
             "timeout": 5,
             "statusMessage": "Checking fullPage screenshot"
           }

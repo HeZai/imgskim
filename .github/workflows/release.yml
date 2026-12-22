@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-release:
+    name: Verify & Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED="v$(python -c 'import sys; sys.path.insert(0, "lib"); import imgskim_core; print(imgskim_core.VERSION)')"
+          echo "Tag: ${TAG}, Expected: ${EXPECTED}"
+          if [[ "${TAG}" != "${EXPECTED}" ]]; then
+            echo "Tag ${TAG} does not match lib/imgskim_core.py VERSION (${EXPECTED})" >&2
+            exit 1
+          fi
+
+      - name: Install cwebp and Ruff
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y webp
+          python -m pip install --upgrade ruff
+
+      - name: Run checks and tests
+        run: |
+          bash -n scripts/install.sh
+          ruff check . bin/imgskim
+          ruff format --check . bin/imgskim
+          python -m unittest discover -s tests -v
+
+      - name: Build release archive and SHA256 checksums
+        run: |
+          mkdir -p dist
+          ARCHIVE="dist/imgskim-${GITHUB_REF_NAME}.tar.gz"
+          git archive --format=tar.gz --prefix="imgskim-${GITHUB_REF_NAME}/" -o "${ARCHIVE}" HEAD
+          (cd dist && sha256sum "imgskim-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/imgskim-${GITHUB_REF_NAME}.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            --title "imgskim ${GITHUB_REF_NAME}" \
+            --generate-notes

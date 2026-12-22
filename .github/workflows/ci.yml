@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install cwebp (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y webp
+          cwebp -version
+
+      - name: Install cwebp (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install webp
+          cwebp -version
+
+      - name: Validate JSON files
+        run: |
+          python -c "
+          import json, pathlib, sys
+          files = list(pathlib.Path('examples').glob('*.json')) + list(pathlib.Path('tests').rglob('*.json'))
+          for path in sorted(files):
+              json.loads(path.read_text(encoding='utf-8'))
+              print(f'OK: {path}')
+          "
+
+      - name: Validate install.sh syntax
+        run: bash -n scripts/install.sh
+
+      - name: Run unit and contract tests
+        run: python -m unittest discover -s tests -v
+
+  lint:
+    name: Ruff Lint & Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python -m pip install --upgrade ruff
+
+      - name: Run Ruff check (including bin/imgskim)
+        run: ruff check . bin/imgskim
+
+      - name: Run Ruff format check (including bin/imgskim)
+        run: ruff format --check . bin/imgskim
