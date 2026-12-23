@@ -72,6 +72,48 @@
       "expect_no_overwrite": true
     },
     {
+      "name": "legacy_view_file_preserves_explicit_high",
+      "input": {
+        "toolCall": {
+          "name": "view_file",
+          "args": {
+            "AbsolutePath": "{{LOCAL_PNG_ABS}}",
+            "MediaResolution": "high"
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_no_overwrite": true
+    },
+    {
+      "name": "legacy_view_file_defaults_to_low",
+      "input": {
+        "toolCall": {
+          "name": "view_file",
+          "args": { "AbsolutePath": "{{LOCAL_PNG_ABS}}" }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_resolution": "low"
+    },
+    {
+      "name": "relative_read_file_ignores_blank_resolution",
+      "input": {
+        "cwd": "{{CWD}}",
+        "toolCall": {
+          "name": "read_file",
+          "args": {
+            "Path": "{{LOCAL_PNG}}",
+            "MediaResolution": null,
+            "ImageOptions": { "MediaResolution": "  ", "CustomFlag": true }
+          }
+        }
+      },
+      "expect_decision": "allow",
+      "expect_resolution": "low",
+      "expect_preserved_option": ["CustomFlag", true]
+    },
+    {
       "name": "malformed_payload_degrades_to_allow",
       "input": "unexpected",
       "expect_decision": "allow",

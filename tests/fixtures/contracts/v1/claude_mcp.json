@@ -5,6 +5,23 @@
   "source": "Claude Code PostToolUse hook protocol (MCP ImageContent & Anthropic ImageBlock)",
   "cases": [
     {
+      "name": "mcp_offload_valid_image_returns_file_notice",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {"tool_response": [{"type": "image", "mimeType": "image/png", "data": "{{PNG_B64}}"}]},
+      "expect_first_type": "text"
+    },
+    {
+      "name": "offload_bad_mime_and_missing_data_return_safe_text",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {"tool_response": [{"type": "image", "mimeType": 42}]},
+      "expect_first_type": "text"
+    },
+    {
+      "name": "shrink_bad_mime_preserves_original",
+      "input": {"tool_response": [{"type": "image", "mimeType": 42, "data": "{{PNG_B64}}"}]},
+      "expect_empty": true
+    },
+    {
       "name": "unknown_mime_block_passes_through",
       "input": {
         "tool_name": "mcp__browser__screenshot",
@@ -29,7 +46,28 @@
       "expect_empty": true
     },
     {
-      "name": "anthropic_source_block_isomorphic_rewrite",
+      "name": "claude_content_array_preserves_text_and_order",
+      "requires_webp": true,
+      "input": {
+        "tool_name": "mcp__browser__screenshot",
+        "tool_response": [
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "{{PNG_B64}}"
+            }
+          },
+          { "type": "text", "text": "截图说明" }
+        ]
+      },
+      "expect_event": "PostToolUse",
+      "expect_is_dict_response": false,
+      "expect_first_media_type": "image/webp"
+    },
+    {
+      "name": "wrapped_response_preserves_is_error",
       "requires_webp": true,
       "env": {
         "IMGSKIM_MCP_MIN_B64": "0"

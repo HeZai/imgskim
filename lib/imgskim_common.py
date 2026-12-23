@@ -10,13 +10,14 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
 
-try:
+if sys.platform == "win32":
+    import msvcrt
+else:
     import fcntl
-except ImportError:
-    fcntl = None
 
 MIME_BY_EXT = {
     ".png": "image/png",
@@ -35,6 +36,7 @@ EXT_BY_MIME["image/jpg"] = ".jpg"
 
 DEFAULT_DETAIL_KEYWORDS = ("contact", "sheet", "grid", "sprite", "review", "delivery", "compare", "diff")
 ENCODE_SECONDS = 15
+ENCODERS = ("cwebp", "sips", "ffmpeg")
 
 # 数值型参数的安全范围约束
 MAX_EDGE_RANGE = (1, 65536)
@@ -64,16 +66,8 @@ def is_truthy_env(name):
 
 
 def redact_path(path):
-    """对路径进行脱敏处理，仅保留主目录缩写或文件名与短哈希。"""
-    if not path:
-        return "<empty>"
-    text = str(path)
-    home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
-    if home and text.startswith(home):
-        text = "~" + text[len(home) :]
-    name = os.path.basename(text) or text
-    digest = hashlib.sha256(str(path).encode("utf-8", errors="replace")).hexdigest()[:8]
-    return f"{name}#{digest}"
+    """只记录短摘要，文件名、查询参数和目录也可能包含敏感数据。"""
+    return hashlib.sha256(str(path).encode("utf-8", errors="replace")).hexdigest()[:8]
 
 
 def debug_log(event, **fields):
@@ -208,14 +202,22 @@ def _user_tag():
     return re.sub(r"[^a-zA-Z0-9._-]", "_", user) or "user"
 
 
+def absolute_directory(value):
+    """将不存在的用户主目录也按路径错误处理，避免中断 Hook 的失败回退。"""
+    try:
+        return Path(value).expanduser().absolute()
+    except RuntimeError as exc:
+        raise PermissionError("无法展开目录中的用户主目录") from exc
+
+
 def _default_cache_root():
     """优先使用用户私有缓存根目录，避免共享临时目录冲突。"""
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
-        return Path(xdg).expanduser().absolute()
+        return absolute_directory(xdg)
     home_env = os.environ.get("HOME") or os.environ.get("USERPROFILE")
     if home_env:
-        home = Path(home_env).expanduser().absolute()
+        home = absolute_directory(home_env)
         if home.is_dir():
             if sys.platform == "darwin":
                 return home / "Library" / "Caches"
@@ -223,14 +225,58 @@ def _default_cache_root():
                 local_app = os.environ.get("LOCALAPPDATA")
                 return Path(local_app).absolute() if local_app else home / ".cache"
             return home / ".cache"
-    return Path(tempfile.gettempdir()).absolute()
+    return _temporary_root()
+
+
+def _temporary_root():
+    # 只读操作不调用会创建探测文件的 tempfile.gettempdir()。
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if value := os.environ.get(name):
+            return Path(value).absolute()
+    return Path("/tmp" if os.name == "posix" else os.environ.get("SystemRoot", "C:/Windows") + "/Temp")
+
+
+def _check_cache_root(root):
+    """未创建时检查最近的已有父目录，允许带粘滞位的共享临时目录。"""
+    for ancestor in (root, *root.parents):
+        try:
+            st = ancestor.stat()
+        except FileNotFoundError:
+            if ancestor.is_symlink():
+                raise PermissionError("缓存根目录包含失效的软链接") from None
+            continue
+        if not stat.S_ISDIR(st.st_mode) or not os.access(ancestor, os.W_OK | os.X_OK):
+            raise PermissionError("缓存根目录不可写")
+        if _is_posix() and st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            raise PermissionError("缓存根目录允许其他用户改写")
+        return
+    raise PermissionError("缓存根目录不可用")
+
+
+def _cache_path(cache_dir=None, *, create=False):
+    configured = cache_dir if cache_dir is not None else os.environ.get("IMGSKIM_CACHE_DIR")
+    name = f"imgskim-{_user_tag()}"
+    try:
+        root = absolute_directory(configured) if configured else _default_cache_root()
+        _check_cache_root(root)
+        if create:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        if configured:
+            raise
+        root = _temporary_root()
+        _check_cache_root(root)
+    target = root / name
+    if create:
+        # 已有受管目录不安全时停止，绝不借回退绕过归属检查。
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_private_dir(target, "缓存")
+    return target
 
 
 def cache_dir_path():
     """返回私有缓存目录的路径（不主动创建）。"""
-    configured = os.environ.get("IMGSKIM_CACHE_DIR")
-    root = Path(configured).expanduser().absolute() if configured else _default_cache_root()
-    return root / f"imgskim-{_user_tag()}"
+    return _cache_path()
 
 
 def _check_private_dir(target, purpose):
@@ -242,14 +288,7 @@ def _check_private_dir(target, purpose):
 
 def private_cache(cache_dir=None):
     """创建并校验用户私有缓存目录，POSIX 下严格校验目录类型、属主与 0700 权限。"""
-    # 自定义位置也只作为父目录，不改变已有目录的权限或接管其中的文件。
-    configured = cache_dir if cache_dir is not None else os.environ.get("IMGSKIM_CACHE_DIR")
-    root = Path(configured).expanduser().absolute() if configured else _default_cache_root()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cache = root / f"imgskim-{_user_tag()}"
-    cache.mkdir(mode=0o700, exist_ok=True)
-    _check_private_dir(cache, "缓存")
-    return cache
+    return _cache_path(cache_dir, create=True)
 
 
 def _is_managed_cache_name(name):
@@ -274,19 +313,19 @@ def _read_cleanup_cursor(cache):
 def _write_cleanup_cursor(cache, offset):
     cursor_path = cache / _CLEANUP_CURSOR_NAME
     try:
-        if cursor_path.is_symlink():
-            return
-        tmp = cache / f"{_CLEANUP_CURSOR_NAME}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(str(max(0, int(offset))))
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise
-        os.replace(tmp, cursor_path)
+            st = cursor_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 32:
+                return False
+            if not cursor_path.read_bytes().strip().isdigit():
+                return False
+        atomic_write(cursor_path, str(max(0, offset)).encode("ascii"))
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _cache_ttl_hours(override=None):
@@ -322,6 +361,7 @@ class BatchInputs:
 
     def __init__(self, paths):
         self.paths = paths
+        self.cleanup_started = False
 
     @cached_property
     def file_ids(self):
@@ -345,13 +385,15 @@ def cache_target(cache, digest, extension, source, protected_paths, cached_dimen
             return target, 0, None
         if not stat.S_ISREG(current.st_mode):
             raise PermissionError("缓存目标必须是普通文件")
-        if has_byte_savings(source.st_size, current.st_size):
+        owned = not _is_posix() or current.st_uid == os.getuid()
+        private = not _is_posix() or stat.S_IMODE(current.st_mode) == 0o600
+        if owned and private and has_byte_savings(source.st_size, current.st_size):
             dims = cached_dimensions(target)
             if dims:
                 return target, current.st_size, dims
         # 不合格的缓存也可能是本批输入。无法排除冲突时换用稳定的备用文件名。
         protected = _protected_ids(source, protected_paths)
-        if protected is not None and (current.st_dev, current.st_ino) not in protected:
+        if owned and protected is not None and (current.st_dev, current.st_ino) not in protected:
             return target, 0, None
         digest = hashlib.sha256(digest.encode("ascii")).hexdigest()[:16]
 
@@ -362,6 +404,10 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
     注意：由于 os.scandir 无法按偏移量随机 seek，跳过 offset 项时仍需枚举前缀目录项（不调用 stat）；
     IMGSKIM_CACHE_SCAN_LIMIT / max_scan 限制的是单次对受管文件执行 stat() 检查的数量，而非目录枚举总项数。
     """
+    if isinstance(protected_paths, BatchInputs):
+        if protected_paths.cleanup_started:
+            return 0
+        protected_paths.cleanup_started = True
     if not is_truthy_env("IMGSKIM_CACHE_CLEANUP"):
         return 0
     try:
@@ -417,9 +463,8 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
 
 def cache_status(cache=None):
     """统计私有缓存目录中的受管文件数量、体积与过期情况，不修改任何文件。"""
-    target = Path(cache) if cache is not None else cache_dir_path()
-    info = {
-        "dir": str(target),
+    info: dict = {
+        "dir": None,
         "exists": False,
         "auto_cleanup": is_truthy_env("IMGSKIM_CACHE_CLEANUP"),
         "managed_files": 0,
@@ -435,6 +480,10 @@ def cache_status(cache=None):
         info.update(ttl_hours=None, ttl_error=str(exc), auto_cleanup=False)
         cutoff = None
     try:
+        target = Path(cache) if cache is not None else cache_dir_path()
+        info["dir"] = str(target)
+        if cache is not None:
+            _check_cache_root(target.parent)
         _check_private_dir(target, "缓存")
         info["exists"] = True
         with os.scandir(target) as entries:
@@ -456,34 +505,44 @@ def cache_status(cache=None):
     except FileNotFoundError:
         pass
     except OSError:
-        info.update(exists=True, unsafe=True)
+        info.update(exists=True if info["dir"] else None, unsafe=True)
     return info
 
 
 def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run=False):
     """显式安全清理私有缓存中的受管文件，绝不触碰原图、无关文件、软链接或子目录。"""
-    target = Path(cache) if cache is not None else cache_dir_path()
-    result = {
-        "dir": str(target),
+    result: dict = {
+        "dir": None,
         "removed_files": 0,
         "freed_bytes": 0,
         "remaining_files": 0,
+        "failed_files": 0,
+        "errors": [],
         "all_files": bool(all_files),
     }
     if dry_run:
         result.update(dry_run=True, would_remove_files=0, would_free_bytes=0)
     cutoff = time.time() - _cache_ttl_hours(ttl_hours) * 3600
+    remaining = 0
+    complete = True
     try:
+        target = Path(cache) if cache is not None else cache_dir_path()
+        result["dir"] = str(target)
+        if cache is not None:
+            _check_cache_root(target.parent)
         _check_private_dir(target, "缓存")
-    except FileNotFoundError:
-        return result
-
-    with os.scandir(target) as entries:
-        for entry in entries:
-            if not _is_managed_cache_name(entry.name):
-                continue
-            try:
-                est = entry.stat(follow_symlinks=False)
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if not _is_managed_cache_name(entry.name):
+                    continue
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    result["failed_files"] += 1
+                    complete = False
+                    continue
                 if not stat.S_ISREG(est.st_mode):
                     continue
                 if all_files or est.st_mtime < cutoff:
@@ -491,15 +550,27 @@ def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run
                         result["would_remove_files"] += 1
                         result["would_free_bytes"] += est.st_size
                     else:
-                        os.unlink(entry.path)
-                        result["removed_files"] += 1
-                        result["freed_bytes"] += est.st_size
-                        continue
-                result["remaining_files"] += 1
-            except OSError:
-                continue
-    if not dry_run:
-        _write_cleanup_cursor(target, 0)
+                        try:
+                            os.unlink(entry.path)
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            result["failed_files"] += 1
+                        else:
+                            result["removed_files"] += 1
+                            result["freed_bytes"] += est.st_size
+                            continue
+                remaining += 1
+    except FileNotFoundError:
+        return result
+    except OSError:
+        result["errors"].append("缓存目录不安全或扫描失败")
+        complete = False
+    if result["failed_files"]:
+        result["errors"].append("部分文件无法检查或删除")
+    if complete and not dry_run and not _write_cleanup_cursor(target, 0):
+        result["errors"].append("无法重置清理游标")
+    result["remaining_files"] = remaining if complete else None
     return result
 
 
@@ -524,7 +595,7 @@ def stats_dir_path():
     """返回本地聚合统计目录路径（独立于单次转码临时目录）。"""
     configured = os.environ.get("IMGSKIM_STATS_DIR")
     if configured:
-        return Path(configured).expanduser().absolute()
+        return absolute_directory(configured)
     return cache_dir_path()
 
 
@@ -533,41 +604,64 @@ def private_stats_dir():
     configured = os.environ.get("IMGSKIM_STATS_DIR")
     if not configured:
         return private_cache()
-    target = Path(configured).expanduser().absolute()
+    target = absolute_directory(configured)
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_private_dir(target, "统计")
     return target
 
 
-def read_stats(cache=None):
-    """读取本地聚合节省统计（不含路径或图片内容）。"""
-    data = _empty_stats()
-    target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
+def unique_json_object(pairs):
+    """拒绝有重复键的 JSON，避免写回配置或统计时静默丢失数据。"""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON 对象包含重复键")
+    return result
+
+
+def _load_stats(target):
+    """仅承认完整的旧版聚合结构，避免把其他程序的同名 JSON 当成统计。"""
+    _check_private_dir(target.parent, "统计")
+    st = target.lstat()
+    conflict = "无法确认 stats.json 归属，已停止操作。请将 IMGSKIM_STATS_DIR 指向独立私有目录"
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (_is_posix() and st.st_uid != os.getuid()):
+        raise PermissionError(conflict)
     try:
-        _check_private_dir(target.parent, "统计")
-        st = target.lstat()
-        if not stat.S_ISREG(st.st_mode):
-            return data
-        loaded = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            for key in ("total_runs", "changed_runs", "orig_bytes", "new_bytes", "saved_bytes"):
-                if isinstance(loaded.get(key), int) and loaded[key] >= 0:
-                    data[key] = loaded[key]
-            if isinstance(loaded.get("by_encoder"), dict):
-                data["by_encoder"] = {
-                    str(k): int(v) for k, v in loaded["by_encoder"].items() if isinstance(v, int) and v >= 0
-                }
-    except (OSError, ValueError, TypeError):
-        pass
-    data["enabled"] = stats_enabled()
+        data = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    except (ValueError, RecursionError) as exc:
+        raise PermissionError(conflict) from exc
+    counters = {"total_runs", "changed_runs", "orig_bytes", "new_bytes", "saved_bytes"}
+    if not isinstance(data, dict) or data.keys() != counters | {"by_encoder"}:
+        raise PermissionError(conflict)
+    encoders = data["by_encoder"]
+    if not isinstance(encoders, dict) or not encoders.keys() <= {*ENCODERS, "external"}:
+        raise PermissionError(conflict)
+    if any(type(n) is not int or n < 0 for n in [*(data[k] for k in counters), *encoders.values()]):
+        raise PermissionError(conflict)
+    if (
+        not sum(encoders.values()) <= data["changed_runs"] <= data["total_runs"]
+        or data["saved_bytes"] != data["orig_bytes"] - data["new_bytes"]
+    ):
+        raise PermissionError(conflict)
     return data
+
+
+def read_stats(cache=None):
+    """读取聚合快照，目录不存在时不创建文件。"""
+    try:
+        target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
+        return dict(_load_stats(target), enabled=stats_enabled())
+    except FileNotFoundError:
+        return _empty_stats()
+    except OSError:
+        return dict(_empty_stats(), error="统计文件冲突或不可读，请检查 IMGSKIM_STATS_DIR")
 
 
 def _update_stats_unlocked(target_dir, result):
     stats_path = target_dir / _STATS_FILENAME
-    if stats_path.is_symlink():
-        return
-    data = read_stats(target_dir)
+    try:
+        data = _load_stats(stats_path)
+    except FileNotFoundError:
+        data = _empty_stats()
     data["total_runs"] += 1
     orig_b = result.get("orig_bytes")
     new_b = result.get("new_bytes")
@@ -578,57 +672,74 @@ def _update_stats_unlocked(target_dir, result):
         data["saved_bytes"] += max(0, orig_b - new_b)
         enc = result.get("encoder")
         if isinstance(enc, str) and enc:
+            if enc not in ENCODERS:
+                enc = "external"
             data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
     payload = {k: v for k, v in data.items() if k != "enabled"}
-    tmp = target_dir / f"{_STATS_FILENAME}.{os.getpid()}.{threading.get_ident()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    atomic_write(stats_path, json.dumps(payload).encode("utf-8"))
+
+
+def atomic_write(target, content):
+    """在目标目录独占创建 0600 临时文件，失败时只收回本次写入。"""
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False)
-    except OSError:
-        tmp.unlink(missing_ok=True)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
         raise
-    os.replace(tmp, stats_path)
+
+
+@contextmanager
+def _stats_lock(directory):
+    """原子替换会改变统计文件的身份，更新与重置均锁定同一独立文件。"""
+    _check_private_dir(directory, "统计")
+    lock = directory / _STATS_LOCK_NAME
+    with _STATS_LOCK:
+        if lock.is_symlink():
+            raise PermissionError("统计锁不安全")
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_size
+                or st.st_nlink != 1
+                or (_is_posix() and st.st_uid != os.getuid())
+            ):
+                raise PermissionError("统计锁不安全")
+            if sys.platform == "win32":
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
 
 def record_stats(result, cache=None):
-    """在启用 IMGSKIM_STATS 时并发安全地记录聚合体积节省统计（无路径、无图像、无外传）。"""
+    """仅在启用时记录本地聚合数据。统计冲突不影响读图。"""
     if not stats_enabled() or not isinstance(result, dict):
         return
     try:
-        target_dir = Path(cache) if cache is not None else private_stats_dir()
-        lock_path = target_dir / _STATS_LOCK_NAME
-        if lock_path.is_symlink():
-            return
-        with _STATS_LOCK:
-            if fcntl is not None:
-                flags = os.O_RDWR | os.O_CREAT
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                lock_fd = os.open(lock_path, flags, 0o600)
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                    try:
-                        _update_stats_unlocked(target_dir, result)
-                    finally:
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(lock_fd)
-            else:
-                _update_stats_unlocked(target_dir, result)
+        directory = Path(cache) if cache is not None else private_stats_dir()
+        with _stats_lock(directory):
+            _update_stats_unlocked(directory, result)
     except OSError:
-        pass
+        print("imgskim 未记录统计，请检查统计文件归属及 IMGSKIM_STATS_DIR 权限", file=sys.stderr)
 
 
 def reset_stats(cache=None, *, dry_run=False):
-    """返回是否有可重置的统计文件，预览时不执行删除。"""
+    """只删除已确认归属的统计文件。预览不创建目录或锁文件。"""
     target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
-        _check_private_dir(target.parent, "统计")
-        if not stat.S_ISREG(target.lstat().st_mode):
-            return False
+        # 不为缺失或归属未知的文件创建锁。取得锁后按最新快照重新判断。
+        _load_stats(target)
         if not dry_run:
-            target.unlink()
+            with _stats_lock(target.parent):
+                _load_stats(target)
+                target.unlink()
         return True
     except FileNotFoundError:
         return False

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${HOME}/.local/bin"
@@ -36,7 +37,13 @@ while [[ $# -gt 0 ]]; do
         echo "Missing argument for --init (codex|claude|agy|all)" >&2
         exit 2
       fi
-      INIT_AGENT="$2"
+      case "$2" in
+        codex|claude|agy|all) INIT_AGENT="$2" ;;
+        *)
+          echo "--init 需要有效目标 (codex|claude|agy|all)" >&2
+          exit 2
+          ;;
+      esac
       shift 2
       ;;
     -h|--help)
@@ -68,6 +75,15 @@ echo "Python: ${PY_VER} ($(command -v python3))"
 HOOK_ARGS=("${INIT_AGENT}")
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   HOOK_ARGS+=(--dry-run)
+fi
+
+# 配置无效时，在修改仓库权限与 CLI 链接前退出。
+if [[ -n "${INIT_AGENT}" && "${DRY_RUN}" -eq 0 ]]; then
+  ACTION=--init
+  if [[ "${UNINSTALL}" -eq 1 ]]; then
+    ACTION=--uninstall
+  fi
+  python3 "${REPO_DIR}/bin/imgskim" "${ACTION}" "${INIT_AGENT}" --dry-run >/dev/null
 fi
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then

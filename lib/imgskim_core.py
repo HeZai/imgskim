@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 
 from imgskim_common import (
@@ -20,6 +21,7 @@ from imgskim_common import (
     MIN_BYTES_RANGE,
     QUALITY_RANGE,
     BatchInputs,
+    absolute_directory,
     bypass,
     cache_status,
     cache_target,
@@ -33,8 +35,9 @@ from imgskim_common import (
     record_stats,
     validate_int_range,
 )
+from imgskim_metadata import preservation_reason
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
@@ -327,7 +330,7 @@ def _select_encoder(ext, img_format):
 
 def _prepare_output_dir(output_dir):
     """校验并创建 --output-dir，拒绝软链接目录或非目录路径。"""
-    out_dir = Path(output_dir).expanduser().absolute()
+    out_dir = absolute_directory(output_dir)
     for part in (*reversed(out_dir.parents), out_dir):
         if part.is_symlink():
             raise PermissionError(f"输出路径不能经过软链接：{part}")
@@ -337,11 +340,26 @@ def _prepare_output_dir(output_dir):
     return out_dir
 
 
+def _retract_copy(dst_path, created):
+    """仅收回本次创建、且未被其他写入者替换或改写的副本。"""
+    try:
+        current = dst_path.lstat()
+        if (
+            os.path.samestat(current, created)
+            and current.st_size == created.st_size
+            and current.st_mtime_ns == created.st_mtime_ns
+        ):
+            dst_path.unlink()
+    except OSError:
+        pass
+
+
 def _atomic_publish_file(src_path, dst_path):
     """以无覆盖、不跟随软链接的原子方式发布文件；若目标已存在则抛出 FileExistsError。"""
+    created = src_path.stat()
     try:
         os.link(src_path, dst_path)
-        return
+        return created
     except FileExistsError:
         raise
     except OSError:
@@ -351,34 +369,111 @@ def _atomic_publish_file(src_path, dst_path):
         flags |= os.O_NOFOLLOW
     fd = os.open(dst_path, flags, 0o600)
     try:
-        with os.fdopen(fd, "wb") as out_f, open(src_path, "rb") as in_f:
-            shutil.copyfileobj(in_f, out_f)
+        with os.fdopen(fd, "wb") as out_f:
+            try:
+                with open(src_path, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f)
+                out_f.flush()
+            finally:
+                created = os.fstat(out_f.fileno())
+        return created
     except OSError:
-        try:
-            os.unlink(dst_path)
-        except OSError:
-            pass
+        _retract_copy(dst_path, created)
         raise
 
 
 def _publish_to_output_dir(src_path, out_dir, in_path, out_ext, digest):
     """将编码结果安全发布到 --output-dir，绝不覆盖原图或任何已有文件。"""
     stem = Path(in_path).stem
-    candidates = [out_dir / f"{stem}{out_ext}", out_dir / f"{stem}-{digest[:8]}{out_ext}"]
-    for candidate in candidates:
+    numbered = (f"-{digest[:8]}-{idx}" for idx in range(1, 1000))
+    for suffix in chain(("", f"-{digest[:8]}"), numbered):
+        candidate = out_dir / f"{stem}{suffix}{out_ext}"
         try:
-            _atomic_publish_file(src_path, candidate)
-            return candidate
-        except FileExistsError:
-            continue
-    for idx in range(1, 1000):
-        candidate = out_dir / f"{stem}-{digest[:8]}-{idx}{out_ext}"
-        try:
-            _atomic_publish_file(src_path, candidate)
-            return candidate
+            return candidate, _atomic_publish_file(src_path, candidate)
         except FileExistsError:
             continue
     raise FileExistsError(f"无法在输出目录中找到未占用的目标文件名：{out_dir}")
+
+
+def _matches_dimensions(size, dims, edge):
+    if not all(size) or not all(dims):
+        return False
+    if edge is None or max(size) <= edge:
+        return dims == size
+    # 各编码器短边取整方式不同，长边必须正好达到目标。
+    return max(dims) == edge and all(abs(d * max(size) - s * edge) < max(size) for s, d in zip(size, dims))
+
+
+def _decodable(path, fmt, deadline):
+    """在同一截止时间内实际解码，避免把只有可读尺寸头的文件交给代理。"""
+    if detect_image_format(path) != fmt or preservation_reason(path, fmt):
+        return False
+    try:
+        if fmt == "jpeg":
+            with open(path, "rb") as handle:
+                handle.seek(-2, os.SEEK_END)
+                if handle.read(2) != b"\xff\xd9":
+                    return False
+        if fmt == "webp" and (decoder := find_executable("dwebp")):
+            run_encoder([decoder, "-quiet", path], deadline)
+        elif ffmpeg := find_ffmpeg():
+            run_encoder(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-xerror",
+                    "-err_detect",
+                    "explode",
+                    "-protocol_whitelist",
+                    "file",
+                    "-f",
+                    FFMPEG_DEMUXER_BY_FORMAT[fmt],
+                    "-i",
+                    path,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                deadline,
+            )
+        elif sips := find_sips():
+            with tempfile.TemporaryDirectory(dir=path.parent) as work:
+                decoded = Path(work) / "decoded.png"
+                run_encoder([sips, "-s", "format", "png", path, "--out", decoded], deadline)
+                return read_dims_fast(decoded) == read_dims_fast(path)
+        elif fmt in ("webp", "png", "jpeg") and (cwebp := find_cwebp()):
+            # 仅安装了 cwebp 时，让它读完像素，丢弃输出。
+            run_encoder([cwebp, "-quiet", "-resize", "1", "1", path], deadline)
+        else:
+            return False
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def candidate_dimensions(path, fmt, size, edge, deadline):
+    """缓存命中和外部 CLI 返回值都必须符合尺寸策略，并能完整解码。"""
+    dims = read_dims_fast(path)
+    if _matches_dimensions(size, dims, edge) and _decodable(path, fmt, deadline):
+        return dims
+    return None
+
+
+def source_version(st):
+    """记录影响源文件身份或内容的元数据，忽略读取本身引起的 atime 变化。"""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _source_digest(path, deadline):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            digest.update(chunk)
+    return digest.digest()
 
 
 def slim_image(
@@ -424,10 +519,6 @@ def slim_image(
     if bypass(in_path, real_path=real_in):
         return unchanged("orig_bypass")
 
-    img_format = detect_image_format(real_in)
-    if img_format is None:
-        return unchanged("invalid_image")
-
     tier, default_edge, default_quality = image_limits(in_path, real_path=real_in)
     if max_edge is None:
         max_edge = default_edge
@@ -450,8 +541,14 @@ def slim_image(
     if not stat.S_ISREG(st.st_mode):
         return unchanged("not_image")
 
+    img_format = detect_image_format(real_in)
+    if img_format is None:
+        return unchanged("invalid_image")
     size = read_dims(real_in, deadline)
     original = {"orig_bytes": st.st_size, "new_bytes": st.st_size, "orig_dims": size, "new_dims": size}
+
+    if reason := preservation_reason(real_in, img_format):
+        return unchanged(reason)
 
     if st.st_size <= min_bytes and ext in (".webp", ".jpg", ".jpeg"):
         if no_resize or (all(size) and max(size) <= max_edge):
@@ -477,20 +574,35 @@ def slim_image(
             **original,
         }
 
-    # 本地文件沿用旧缓存键，内联图片只按已授权的响应内容识别，不依赖临时路径。
-    identity = (real_in, st.st_mtime_ns) if content_digest is None else (content_digest, ext)
-    key = (*identity, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
-    digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
+    # 以内容区分同名等长换图。内联输入复用已授权字节的摘要，不读取原路径。
+    inline = content_digest is not None
+    try:
+        if not inline:
+            content_digest = _source_digest(real_in, deadline)
+    except TimeoutError:
+        return unchanged("timeout")
+    except OSError:
+        return unchanged("source_changed")
+
+    def source_unchanged():
+        if inline:
+            return True
+        try:
+            return source_version(os.stat(in_path)) == source_version(st)
+        except OSError:
+            return False
+
+    key = (ext if inline else real_in, content_digest, max_edge, quality, no_resize, encoder, out_ext)
+    digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
 
-    def cached_dimensions(path):
-        dims = read_dims_fast(path)
-        if not all(dims) or (not no_resize and max(dims) > max_edge):
-            return None
-        if no_resize and all(size) and dims != size:
-            return None
-        return dims
+    edge = None if no_resize else max_edge
+    output_format = "jpeg" if out_ext == ".jpg" else "webp"
 
+    def cached_dimensions(path):
+        return candidate_dimensions(path, output_format, size, edge, deadline)
+
+    published = None
     try:
         out_dir = _prepare_output_dir(output_dir) if output_dir is not None else None
         if out_dir is None:
@@ -517,14 +629,13 @@ def slim_image(
                     run_encoder([sips, "-s", "format", "png", real_in, "--out", os.fspath(source)], deadline)
                     size = read_dims_fast(source)
                 target = Path(work) / ("result" + out_ext)
-                edge = None if no_resize else max_edge
                 dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
                 if not all(size):
                     # 文件头和系统工具都无法识别尺寸时，用首次未缩放的输出测量。
                     size = dims
                     if not no_resize and max(size) > max_edge:
                         dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
-                if not all(dims) or (not no_resize and max(dims) > max_edge):
+                if not _matches_dimensions(size, dims, edge):
                     return unchanged("encode_failed")
                 new_bytes = target.stat().st_size
                 if img_format == "png" and encoder[0] == "cwebp" and not has_byte_savings(st.st_size, new_bytes):
@@ -535,9 +646,14 @@ def slim_image(
                     new_bytes = target.stat().st_size
                 if not has_byte_savings(st.st_size, new_bytes):
                     return unchanged("no_gain")
+                if not _decodable(target, output_format, deadline):
+                    return unchanged("encode_failed")
                 target.chmod(0o600)
-                if out_dir is None:
+                if not source_unchanged():
+                    return unchanged("source_changed")
+                if out_path is not None:
                     try:
+                        published = target.stat()
                         os.replace(target, out_path)
                     except OSError:
                         if inline_temp_dir is None:
@@ -545,7 +661,7 @@ def slim_image(
                         # 发布时才发现缓存不可写，直接使用已编码的副本。
                         out_dir = inline_temp_dir
                 if out_dir is not None:
-                    out_path = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
+                    out_path, published = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
     except PermissionError:
         return unchanged("unsafe_output" if output_dir is not None else "unsafe_cache")
     except subprocess.TimeoutExpired:
@@ -553,6 +669,10 @@ def slim_image(
     except (OSError, ValueError, subprocess.SubprocessError):
         return unchanged("encode_failed")
 
+    if not source_unchanged():
+        if published is not None:
+            _retract_copy(out_path, published)
+        return unchanged("source_changed")
     res = {
         "changed": True,
         "path": str(out_path),
@@ -611,7 +731,7 @@ def batch_slim_images(
     files = collect_image_inputs(paths, recursive=recursive)
     protected = BatchInputs(files)
     results = []
-    for idx, file_path in enumerate(files):
+    for file_path in files:
         res = slim_image(
             file_path,
             max_edge=max_edge,
@@ -620,7 +740,6 @@ def batch_slim_images(
             no_resize=no_resize,
             dry_run=dry_run,
             output_dir=output_dir,
-            skip_cleanup=(idx > 0),
             protected_paths=protected,
         )
         results.append(res)
@@ -714,9 +833,9 @@ def run_doctor(repo_root=None):
             try:
                 val = int(raw.strip())
                 if val < low or val > high:
-                    env_issues.append(f"{var}={raw} 超出范围 [{low}, {high}] / out of range [{low}, {high}]")
+                    env_issues.append(f"{var} 超出范围 [{low}, {high}] / out of range [{low}, {high}]")
             except ValueError:
-                env_issues.append(f"{var}={raw} 非整数 / not an integer")
+                env_issues.append(f"{var} 非整数 / not an integer")
 
     deprecated_env = []
     for old_var, new_var in LEGACY_ENV_MAP.items():

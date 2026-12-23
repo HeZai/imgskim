@@ -7,6 +7,8 @@ import os
 import sys
 from pathlib import Path
 
+# 参数错误、自检与预览也不得在仓库内生成字节码。
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from imgskim_common import (  # noqa: E402
     CACHE_TTL_RANGE,
@@ -30,7 +32,7 @@ from imgskim_core import (  # noqa: E402
     run_doctor,
     slim_image,
 )
-from imgskim_setup import init_agent_hooks, uninstall_agent_hooks  # noqa: E402
+from imgskim_setup import diagnose_agent_hooks, init_agent_hooks, uninstall_agent_hooks  # noqa: E402
 
 # 保持向后兼容的模块级导出（供 runpy 与外部脚本调用）。
 __all__ = [
@@ -77,6 +79,12 @@ def _print_doctor_human(report):
         f"(managed={cache['managed_files']}, expired={cache['expired_files']}, "
         f"auto_cleanup={'on' if cache['auto_cleanup'] else 'off'})"
     )
+    print(f"  本地脚本可执行 {sum(h['executable'] for h in report['hooks'].values())}/{len(report['hooks'])}")
+    for agent, info in report.get("clients", {}).items():
+        print(f"  [{agent}] 配置 {info['status']}，宿主信任 {info['trusted']}，实际执行 {info['executed']}")
+        print(f"    {info['hint']}")
+        for warning in info["warnings"]:
+            print(f"    {warning}")
     if report["env_issues"]:
         print("  Env issues / 环境变量问题:")
         for item in report["env_issues"]:
@@ -143,7 +151,13 @@ def main(argv=None):
     parser.add_argument("--output-dir", default=None, help="Write compressed copies to a safe directory")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     parser.add_argument("--debug", action="store_true", help="Emit redacted diagnostics to stderr")
-    parser.add_argument("--doctor", action="store_true", help="Check Python, encoders, cache, and hooks")
+    parser.add_argument(
+        "--doctor",
+        nargs="?",
+        const="base",
+        choices=("base", "codex", "claude", "agy", "all"),
+        help="自检本地环境，可选检查指定客户端配置",
+    )
     parser.add_argument("--cache-status", action="store_true", help="Show private cache status")
     parser.add_argument("--cache-clean", action="store_true", help="Explicitly remove expired managed cache files")
     parser.add_argument(
@@ -169,15 +183,20 @@ def main(argv=None):
         default=None,
         help="Remove imgskim hooks from agent config while preserving user settings",
     )
-    parser.add_argument("--home-dir", default=None, help="Override target home directory for --init/--uninstall")
+    parser.add_argument("--home-dir", default=None, help="指定 --init/--uninstall/--doctor 的配置主目录")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
+    if args.home_dir is not None and not args.home_dir.strip():
+        parser.error("--home-dir 不能为空")
 
     if args.debug:
         os.environ["IMGSKIM_DEBUG"] = "1"
 
     if args.doctor:
         report = run_doctor()
+        if args.doctor != "base":
+            report["clients"] = diagnose_agent_hooks(args.doctor, home_dir=args.home_dir)
+            report["ok"] = report["ok"] and all(info["ok"] for info in report["clients"].values())
         if args.json:
             print(json.dumps(report, ensure_ascii=False))
         else:
@@ -200,14 +219,16 @@ def main(argv=None):
             return 1
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
-        elif args.dry_run:
-            print(f"[dry-run] 预计清理 {res['would_remove_files']} 个文件，释放 {res['would_free_bytes']} 字节")
         else:
-            print(
-                f"Removed / 已清理: {res['removed_files']} files ({res['freed_bytes']} bytes), "
-                f"remaining / 剩余: {res['remaining_files']}"
-            )
-        return 0
+            remaining = "未知" if res["remaining_files"] is None else res["remaining_files"]
+            if args.dry_run:
+                print(f"[dry-run] 预计清理 {res['would_remove_files']} 个文件，释放 {res['would_free_bytes']} 字节")
+            else:
+                print(f"Removed / 已清理: {res['removed_files']} files ({res['freed_bytes']} bytes)")
+            print(f"remaining / 剩余: {remaining}，失败: {res['failed_files']}")
+            for error in res["errors"]:
+                print(error, file=sys.stderr)
+        return 1 if res["errors"] else 0
 
     if args.reset_stats:
         try:
@@ -229,12 +250,16 @@ def main(argv=None):
         if args.json:
             print(json.dumps(info, ensure_ascii=False))
         else:
-            _print_stats_human(info)
-        return 0
+            if info.get("error"):
+                print(info["error"], file=sys.stderr)
+            else:
+                _print_stats_human(info)
+        return 1 if info.get("error") else 0
 
-    if args.init:
+    if args.init or args.uninstall:
+        configure = init_agent_hooks if args.init else uninstall_agent_hooks
         try:
-            res = init_agent_hooks(args.init, home_dir=args.home_dir, dry_run=args.dry_run)
+            res = configure(args.init or args.uninstall, home_dir=args.home_dir, dry_run=args.dry_run)
         except (OSError, ValueError) as exc:
             print(f"Error / 错误: {exc}", file=sys.stderr)
             return 1
@@ -242,30 +267,18 @@ def main(argv=None):
             print(json.dumps(res, ensure_ascii=False))
         else:
             for item in res:
-                action = (
-                    "would update"
-                    if item["dry_run"] and item["changed"]
-                    else ("updated" if item["changed"] else "unchanged")
-                )
-                print(f"[{item['agent']}] {action}: {item['config']}")
-        return 0
-
-    if args.uninstall:
-        try:
-            res = uninstall_agent_hooks(args.uninstall, home_dir=args.home_dir, dry_run=args.dry_run)
-        except (OSError, ValueError) as exc:
-            print(f"Error / 错误: {exc}", file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False))
-        else:
-            for item in res:
-                action = (
-                    f"would remove {item['removed']}"
-                    if item["dry_run"] and item["changed"]
-                    else (f"removed {item['removed']}" if item["changed"] else "unchanged")
-                )
-                print(f"[{item['agent']}] {action}: {item['config']}")
+                action = "预览" if item["dry_run"] else "完成"
+                print(f"[{item['agent']}] {action} {item['config']}")
+                if args.init:
+                    print(f"  新增 {', '.join(item['add']) or '无'}，保留 {', '.join(item['keep']) or '无'}")
+                    if item["update"]:
+                        print(f"  更新旧版 Windows 命令 {', '.join(item['update'])}")
+                else:
+                    print(f"  移除 {item['removed']} 项")
+                if item["backup"]:
+                    print(f"  备份 {item['backup']}")
+                for warning in item["warnings"]:
+                    print(f"  {warning}")
         return 0
 
     if not args.paths:
