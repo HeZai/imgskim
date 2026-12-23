@@ -10,24 +10,38 @@ def _read(stream, size):
     return data
 
 
-def _default_exif(data):
-    """仅解析 APP1 的 TIFF 主目录。方向必须缺省或明确为单个 SHORT 1。"""
-    if not data.startswith(b"Exif\0\0"):
-        return False
-    tiff = data[6:]
-    order = {b"II*\0": "<", b"MM\0*": ">"}.get(tiff[:4])
+def _tiff(stream, length=None):
+    """读取 TIFF 主目录。内嵌 EXIF 的偏移相对 TIFF 起点，不能越过当前块。"""
+    base = stream.tell()
+    if length is not None and length < 8:
+        return "exif_orientation"
+    order = {b"II*\0": "<", b"MM\0*": ">"}.get(_read(stream, 4))
     if order is None:
-        return False
-    start = struct.unpack_from(order + "I", tiff, 4)[0]
-    count = struct.unpack_from(order + "H", tiff, start)[0]
-    end = start + 2 + 12 * count
-    if start < 8 or end + 4 > len(tiff):
-        return False
-    for offset in range(start + 2, end, 12):
-        tag, kind, length, value = struct.unpack_from(order + "HHIH", tiff, offset)
-        if tag == 0x0112 and (kind, length, value) != (3, 1, 1):
-            return False
-    return True
+        return "exif_orientation"
+    start = struct.unpack(order + "I", _read(stream, 4))[0]
+    if start < 8 or (length is not None and start + 2 > length):
+        return "exif_orientation"
+    stream.seek(base + start)
+    count = struct.unpack(order + "H", _read(stream, 2))[0]
+    if length is not None and start + 2 + 12 * count + 4 > length:
+        return "exif_orientation"
+    for _ in range(count):
+        tag, kind, entries, value = struct.unpack(order + "HHIH2x", _read(stream, 12))
+        if tag == 0x0112 and (kind, entries, value) != (3, 1, 1):
+            return "exif_orientation"
+    # 独立 TIFF 的后续目录表示多页。内嵌 EXIF 可用它存放缩略图。
+    if _read(stream, 4) != bytes(4) and length is None:
+        return "animated"
+    return None
+
+
+def _default_exif(stream, size):
+    """WebP 可能带有与 JPEG 相同的 Exif 前缀，PNG 通常直接存储 TIFF。"""
+    if size >= 6 and _read(stream, 6) == b"Exif\0\0":
+        size -= 6
+    elif size >= 6:
+        stream.seek(-6, 1)
+    return _tiff(stream, size) is None
 
 
 def _jpeg_is_upright(stream):
@@ -41,12 +55,11 @@ def _jpeg_is_upright(stream):
         size = int.from_bytes(_read(stream, 2), "big") - 2
         if size < 0:
             return False
-        if marker == b"\xe1":
-            data = _read(stream, size)
-            if data.startswith(b"Exif") and not _default_exif(data):
+        end = stream.tell() + size
+        if marker == b"\xe1" and size >= 4 and _read(stream, 4) == b"Exif":
+            if size < 6 or _read(stream, 2) != b"\0\0" or _tiff(stream, size - 6):
                 return False
-        else:
-            stream.seek(size, 1)
+        stream.seek(end)
     return False
 
 
@@ -86,7 +99,10 @@ def _png(stream):
         if kind == b"IEND":
             _read(stream, 4)
             return None if not size else "invalid_animation"
-        stream.seek(size + 4, 1)
+        next_chunk = stream.tell() + size + 4
+        if kind == b"eXIf" and not _default_exif(stream, size):
+            return "exif_orientation"
+        stream.seek(next_chunk)
 
 
 def _webp(stream):
@@ -95,6 +111,7 @@ def _webp(stream):
         return "invalid_animation"
     stream.seek(12)
     seen = False
+    expects_exif = seen_exif = False
     while stream.tell() < end:
         kind, size = struct.unpack("<4sI", _read(stream, 8))
         next_chunk = stream.tell() + size + (size & 1)
@@ -103,29 +120,22 @@ def _webp(stream):
         if kind == b"VP8X":
             if size != 10:
                 return "invalid_animation"
-            if _read(stream, 1)[0] & 2:
+            flags = _read(stream, 1)[0]
+            if flags & 2:
                 return "animated"
+            expects_exif = bool(flags & 8)
+        if kind == b"EXIF":
+            if not _default_exif(stream, size):
+                return "exif_orientation"
+            seen_exif = True
         if kind in (b"VP8 ", b"VP8L"):
             if seen:
                 return "animated"
             seen = True
         stream.seek(next_chunk)
+    if expects_exif and not seen_exif:
+        return "exif_orientation"
     return None if seen and stream.tell() == end else "invalid_animation"
-
-
-def _tiff(stream):
-    """经典 TIFF 的首个图像目录末尾非零偏移指向下一页。"""
-    header = _read(stream, 8)
-    order = "little" if header[:2] == b"II" else "big"
-    start = int.from_bytes(header[4:], order)
-    if start < 8:
-        return "invalid_animation"
-    stream.seek(start)
-    count = int.from_bytes(_read(stream, 2), order)
-    stream.seek(12 * count, 1)
-    if int.from_bytes(_read(stream, 4), order):
-        return "animated"
-    return None
 
 
 def preservation_reason(path, fmt):

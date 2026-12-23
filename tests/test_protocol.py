@@ -8,9 +8,41 @@ from pathlib import Path
 from unittest import skipUnless
 
 from test_contracts import CLI, CODEX, HAS_WEBP, MCP, READ, IsolatedCase, b64, imgskim_common, invoke_script, make_png
+from test_images import CORNERS
 
 
 class ProtocolTests(IsolatedCase):
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_mcp_custom_threshold_replaces_the_binary_skip_for_small_jpegs(self):
+        # 约 60 KB 的合法 JPEG，尺寸无需缩放，注释段使压缩收益稳定超过 5%。
+        raw = CORNERS[:2] + b"\xff\xfe\xea\x62" + bytes(60000) + CORNERS[2:]
+        image = {"type": "image", "mimeType": "image/jpeg", "data": b64(raw)}
+        payload = {"tool_response": [image], "tool_name": "mcp__computer__screenshot"}
+        self.assertFalse(invoke_script(MCP, payload=payload).stdout)
+        limit = len(image["data"])
+        self.assertFalse(invoke_script(MCP, payload=payload, IMGSKIM_MCP_MIN_B64=str(limit + 1)).stdout)
+        for executable in ("", str(CLI)):
+            proc = invoke_script(MCP, payload=payload, IMGSKIM_BIN=executable, IMGSKIM_MCP_MIN_B64=str(limit))
+            block = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]
+            self.assertEqual(block["mimeType"], "image/webp")
+            self.assertLess(len(block["data"]), limit * 0.95)
+
+    def test_unknown_siblings_do_not_leak_through_offload_or_change_stats_in_shrink(self):
+        block = {"type": "image", "mimeType": "image/png", "data": b64(self.png_bytes)}
+        other = {"type": "text", "text": "保留说明"}
+        content = [block, {"type": ["unknown"], "text": "SENSITIVE"}, None, other]
+        payload = {"tool_response": {"content": content, "isError": False}}
+        os.environ["IMGSKIM_STATS"] = "1"
+        self.assertFalse(invoke_script(MCP, payload=payload).stdout)
+        self.assertEqual(imgskim_common.read_stats()["total_runs"], 0)
+        proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload")
+        self.assertNotIn("SENSITIVE", proc.stdout)
+        self.assertNotIn(block["data"], proc.stdout)
+        result = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertFalse(result["isError"])
+        self.assertEqual([b["type"] for b in result["content"]], ["text"] * 4)
+        self.assertEqual(result["content"][-1], other)
+
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_mcp_threshold_is_inclusive_and_does_not_limit_offload(self):
         png = make_png(320, 100)

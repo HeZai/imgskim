@@ -5,6 +5,62 @@
   "source": "Claude Code PostToolUse hook protocol (MCP ImageContent & Anthropic ImageBlock)",
   "cases": [
     {
+      "name": "native_mcp_list_shrinks_image_and_preserves_other_blocks",
+      "requires_webp": true,
+      "input": {
+        "tool_response": [
+          {"type": "image", "mimeType": "image/png", "data": "{{PNG_B64}}"},
+          {"type": "resource_link", "name": "图片说明", "uri": "file:///notes.txt", "_meta": {"index": 1}},
+          {"type": "audio", "mimeType": "audio/wav", "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA=="},
+          {"type": "resource", "resource": {"uri": "file:///notes.txt", "text": "截图说明"}}
+        ]
+      },
+      "expect_first_type": "image",
+      "expect_first_media_type": "image/webp"
+    },
+    {
+      "name": "native_mcp_list_offloads_only_the_image",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {
+        "tool_response": [
+          {"type": "image", "mimeType": "image/png", "data": "{{PNG_B64}}"},
+          {"type": "resource_link", "name": "图片说明", "uri": "file:///notes.txt", "_meta": {"index": 1}},
+          {"type": "audio", "mimeType": "audio/wav", "data": "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA=="},
+          {"type": "resource", "resource": {"uri": "file:///notes.txt", "text": "截图说明"}}
+        ]
+      },
+      "expect_first_type": "text"
+    },
+    {
+      "name": "anthropic_image_list_does_not_allow_native_only_types",
+      "requires_webp": true,
+      "input": {
+        "tool_response": [
+          {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "{{PNG_B64}}"}},
+          {"type": "resource_link", "name": "图片说明", "uri": "file:///notes.txt"}
+        ]
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "legacy_mcp_only_returns_the_requested_output_key",
+      "env": {"IMGSKIM_MCP_MODE": "offload", "IMGSKIM_MCP_LEGACY_OUTPUT": "1"},
+      "input": {"tool_response": [{"type": "image", "mimeType": "image/png", "data": "{{PNG_B64}}"}]},
+      "expect_output_key": "updatedMCPToolOutput",
+      "expect_first_type": "text"
+    },
+    {
+      "name": "unknown_sibling_type_skips_shrink_rewrite",
+      "requires_webp": true,
+      "input": {
+        "tool_response": [
+          {"type": "image", "mimeType": "image/png", "data": "{{PNG_B64}}"},
+          {"type": "[REDACTED]", "text": "不支持的类型"}
+        ]
+      },
+      "expect_empty": true
+    },
+    {
       "name": "mcp_offload_valid_image_returns_file_notice",
       "env": {"IMGSKIM_MCP_MODE": "offload"},
       "input": {"tool_response": [{"type": "image", "mimeType": "image/png", "data": "{{PNG_B64}}"}]},
