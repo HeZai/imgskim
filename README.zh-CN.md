@@ -43,7 +43,7 @@
 | `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse`（`Read`） | 只压缩 `Read` 已获准返回的图片，不重新读取磁盘原文件；先校验 MIME，对含可信尺寸的小 JPEG/WebP 快速跳过。 |
 | `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse`（MCP） | 通过 `updatedToolOutput` 压缩 MCP 返回的 Base64 图片，多图支持有界并发（保序、共享总预算、单图失败回退）；`computer` 类工具自动 `--no-resize` 保持点击坐标不变。 |
 | `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | 阻止（或提醒）未传落盘路径（`filePath`/`filename`）的内联 `fullPage` 整页截图。 |
-| `hooks/agy/image_guard.py` | Antigravity `PreToolUse`（`read_file`/`view_file`） | 未显式指定 `MediaResolution` 时设为 `low`（命中细节关键词设为 `medium`），保留其余 `ImageOptions` 字段、`.orig.` 与软链接规则及显式分辨率。（AGY 不支持 PostToolUse 图片内容改写。） |
+| `hooks/agy/image_guard.py` | Antigravity `PreToolUse`（`read_file`/`view_file`） | 尊重 `ImageOptions.MediaResolution` 和旧版顶层 `MediaResolution`。两处都缺失、为 `null` 或空白时才设为 `low`（命中细节关键词设为 `medium`），保留其余 `ImageOptions` 字段、`.orig.` 与软链接规则。（AGY 不支持 PostToolUse 图片内容改写。） |
 
 ## 编码器支持与 Linux 回退说明
 
@@ -87,11 +87,23 @@ imgskim --init all
 imgskim --uninstall all --dry-run
 ```
 
-CLI 的 `--home-dir DIR` 指定客户端配置主目录，适用于初始化、卸载和按端自检。省略时用当前用户主目录，显式空值会被拒绝。所有目标先检查配置结构、路径及可判定的写入冲突。配置有重复键或无效的 JSON 值时停止。保留已有空组、包装命令、其他仓库的命令和自定义的超时或提示文字。初始化预览列出拟新增和保留的脚本，卸载预览给出拟移除数量。相同脚本的包装命令和过短的 timeout 请手动核对，工具不会执行配置命令或自动调整超时。图像转码示例给 20 秒，轻量保护给 5 秒。
+CLI 的 `--home-dir DIR` 指定客户端配置主目录，适用于初始化、卸载和按端自检。省略时用当前用户主目录，显式空值会被拒绝。所有目标先检查配置结构、路径及可判定的写入冲突。配置有重复键或无效的 JSON 值时停止。保留已有空组、包装命令、其他仓库的命令和自定义的超时或提示文字。初始化预览列出拟新增、更新和保留的脚本，卸载预览给出拟移除数量。相同脚本的包装命令和过短的 timeout 请手动核对，工具不会执行配置命令或自动调整超时。图像转码示例给 20 秒，轻量保护给 5 秒。
 
 每份配置独立原子替换，旧配置先备份到同目录的 `.bak.*`（0600）。卸载时参考最近一次备份辨认原有空对象和空事件列表，不从备份恢复命令。中途写入失败时命令列出失败目标、已写入目标及备份，不跨端回滚。确认后可将各备份复制回对应配置。新建的配置没有旧文件备份，可用 `--uninstall` 移除受管规则。
 
-或手动将 [`examples/`](./examples/) 中对应的配置片段合并到本机配置（将其中的 `/path/to/imgskim` 替换为实际路径）：
+**Windows** 可跳过 Bash 安装脚本。将 Python 3.9+ 加入 `PATH` 后，在仓库根目录运行以下命令。
+
+```powershell
+py -3 bin/imgskim --init all --dry-run
+py -3 bin/imgskim --init all
+py -3 bin/imgskim --uninstall all --dry-run
+```
+
+没有 `py` 启动器时，将 `py -3` 换成 `python`。Windows 下生成的 Hook 也按此顺序选择解释器，并为 Codex 设置 `commandWindows`。按端自检用 `legacy` 标记旧安装器生成的 Windows 命令。`--init all --dry-run --json` 在 `update` 中列出将更新的脚本。去掉 `--dry-run` 后只更新受管命令，保留自定义超时、包装命令和参数。
+
+Windows 仓库路径含 `$` 或反引号时，安装程序通过 [Claude Code 的 `args` 字段](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form) 直接传递脚本路径，避免被 Shell 展开。这种情况需要 Claude Code 2.1.139 或更高版本。
+
+手动配置时，将 [`examples/`](./examples/) 中的片段合并到本机配置，把 `/path/to/imgskim` 替换为实际路径。Windows 路径使用正斜杠（如 `C:/My Tools/imgskim`），按本机环境调整 Python 命令。
 
 - **Codex**：`~/.codex/hooks.json` ← [`examples/codex-hooks.json`](./examples/codex-hooks.json)
 - **Claude Code**：`~/.claude/settings.json` ← [`examples/claude-settings-hooks.json`](./examples/claude-settings-hooks.json)

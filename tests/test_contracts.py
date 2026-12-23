@@ -4,14 +4,17 @@ import base64
 import importlib.util
 import io
 import json
+import ntpath
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,32 +118,46 @@ class ContractAndRegressionTests(IsolatedCase):
                     extra_env = case.get("env") or {}
                     proc = invoke_script(hook_script, payload=payload, **extra_env)
                     out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+                    output = out.get("hookSpecificOutput", {})
 
                     if case.get("expect_empty"):
                         self.assertEqual(out, {})
                     if "expect_event" in case:
-                        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], case["expect_event"])
+                        self.assertEqual(output["hookEventName"], case["expect_event"])
                     if "expect_decision" in case:
                         if "hookSpecificOutput" in out:
-                            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], case["expect_decision"])
+                            self.assertEqual(output["permissionDecision"], case["expect_decision"])
                         else:
                             self.assertEqual(out["decision"], case["expect_decision"])
+                    if case.get("expect_decision") == "deny":
+                        reason = output["permissionDecisionReason"]
+                        self.assertIsInstance(reason, str)
+                        self.assertTrue(reason.strip())
                     if case.get("expect_updated_input_has_path"):
-                        updated_path = out["hookSpecificOutput"]["updatedInput"]["path"]
-                        self.assertTrue(Path(updated_path).is_file())
+                        self.assertEqual(set(output), {"hookEventName", "permissionDecision", "updatedInput"})
+                        updated = output["updatedInput"]
+                        self.assertTrue(Path(updated["path"]).is_file())
+                        self.assertFalse(Path(updated["path"]).samefile(self.local_png))
+                        self.assertEqual(updated, dict(payload["tool_input"], path=updated["path"]))
                     if "expect_mime" in case:
-                        self.assertEqual(
-                            out["hookSpecificOutput"]["updatedToolOutput"]["file"]["type"], case["expect_mime"]
-                        )
-                    if case.get("expect_first_type"):
-                        self.assertEqual(
-                            out["hookSpecificOutput"]["updatedToolOutput"][0]["type"], case["expect_first_type"]
-                        )
-                    if case.get("expect_is_dict_response"):
-                        self.assertIsInstance(out["hookSpecificOutput"]["updatedToolOutput"], dict)
-                    if "expect_first_media_type" in case:
-                        first = out["hookSpecificOutput"]["updatedToolOutput"]["content"][0]
-                        self.assertEqual(first["source"]["media_type"], case["expect_first_media_type"])
+                        self.assertEqual(output["updatedToolOutput"]["file"]["type"], case["expect_mime"])
+                    if "expect_dimensions" in case:
+                        dimensions = output["updatedToolOutput"]["file"]["dimensions"]
+                        for key, expected in case["expect_dimensions"].items():
+                            self.assertIs(type(dimensions[key]), int)
+                            self.assertEqual(dimensions[key], expected)
+                    if "expect_first_type" in case:
+                        self.assertEqual(output["updatedToolOutput"][0]["type"], case["expect_first_type"])
+                    if "expect_is_dict_response" in case:
+                        response = output["updatedToolOutput"]
+                        original = payload["tool_response"]
+                        if case["expect_is_dict_response"]:
+                            self.assertIsInstance(response, dict)
+                            self.assertIs(response["isError"], original["isError"])
+                            response, original = response["content"], original["content"]
+                        self.assertIsInstance(response, list)
+                        self.assertEqual(response[0]["source"]["media_type"], case["expect_first_media_type"])
+                        self.assertEqual(response[1:], original[1:])
                     if "expect_resolution" in case:
                         self.assertEqual(out["overwrite"]["ImageOptions"]["MediaResolution"], case["expect_resolution"])
                     if "expect_preserved_option" in case:
@@ -149,8 +166,8 @@ class ContractAndRegressionTests(IsolatedCase):
                     if case.get("expect_no_overwrite"):
                         self.assertNotIn("overwrite", out)
                     if case.get("expect_additional_context"):
-                        self.assertIn("additionalContext", out["hookSpecificOutput"])
-                        self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+                        self.assertTrue(output["additionalContext"].strip())
+                        self.assertNotIn("permissionDecision", output)
 
     # --- Group 2: Codex boundaries, remote, review_only, symlink escape ---
     def test_codex_rejects_out_of_cwd_and_symlink_escape(self):
@@ -166,18 +183,18 @@ class ContractAndRegressionTests(IsolatedCase):
         # 确认未生成任何缓存副本
         self.assertFalse(self.cache_dir.exists())
 
-    def test_codex_tool_target_is_remote_skips_before_path_or_transcode(self):
+    def test_codex_remote_and_review_only_skip_before_transcode(self):
         spec = importlib.util.spec_from_file_location("shrink_view_image", str(CODEX))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        # 本地恰好存在同名文件（相对路径与绝对路径），但 tool_target_is_remote=true 时不调用转码、不产生副本与输出
-        for path_arg in ("screen.png", str(self.local_png)):
-            payload = {
-                "cwd": str(self.cwd),
-                "tool_target_is_remote": True,
-                "tool_input": {"path": path_arg},
-            }
+        # 即使本地存在同名文件，也不能为远端调用或审阅请求启动转码。
+        for flag, path_arg in (
+            ("tool_target_is_remote", "screen.png"),
+            ("tool_target_is_remote", str(self.local_png)),
+            ("review_only", "screen.png"),
+        ):
+            payload = {"cwd": str(self.cwd), flag: True, "tool_input": {"path": path_arg}}
             stdout_buf = io.StringIO()
             with patch.object(mod, "run_imgskim") as mock_run:
                 with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
@@ -255,6 +272,17 @@ class ContractAndRegressionTests(IsolatedCase):
             ).stdout
         )
         self.assertEqual(out3["overwrite"]["ImageOptions"]["MediaResolution"], "medium")
+
+    def test_agy_explicit_resolution_and_cwd_relative_alias(self):
+        target = self.cwd / "grid.png"
+        target.write_bytes(self.png_bytes)
+        (self.cwd / "alias.png").symlink_to(target)
+        args = {"Path": "alias.png", "ImageOptions": "invalid", "MediaResolution": "medium"}
+        payload = {"cwd": str(self.cwd), "toolCall": {"name": "read_file", "args": args}}
+        self.assertEqual(json.loads(invoke_script(AGY, payload=payload).stdout), {"decision": "allow"})
+        args["MediaResolution"] = "  "
+        out = json.loads(invoke_script(AGY, payload=payload).stdout)
+        self.assertEqual(out["overwrite"]["ImageOptions"]["MediaResolution"], "medium")
 
     # --- Group 5: In-process reuse + IMGSKIM_BIN override + multi-image MCP concurrency ---
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
@@ -623,6 +651,119 @@ class ContractAndRegressionTests(IsolatedCase):
         self.assertEqual(remaining["PreToolUse"][0]["hooks"], user_hooks)
         self.assertEqual(remaining["PreToolUse"][1:], groups[2:])
         self.assertEqual(remaining["CustomEvent"], [])
+
+    @contextmanager
+    def windows_setup(self, root, launcher="py.exe"):
+        render = imgskim_setup._render_example
+
+        def render_windows(example, _root):
+            with patch.object(imgskim_setup, "os") as win, patch.object(shutil, "which", return_value=launcher):
+                win.path = ntpath
+                return render(example, root)
+
+        def readable(script):
+            # 模拟 Windows 仓库路径，实际检查本机脚本，配置只读写临时主目录。
+            return script.is_relative_to(root) and ROOT.joinpath(*script.relative_to(root).parts).is_file()
+
+        with (
+            patch.object(imgskim_setup, "_render_example", render_windows),
+            patch.object(imgskim_setup, "_script_readable", readable),
+        ):
+            yield
+
+    def test_windows_templates_and_upgrade_in_isolated_home(self):
+        root = PureWindowsPath(r"C:\My Tools\图片 & notes\imgskim")
+        home = self.root / "windows-home"
+        for agent, spec in imgskim_setup.AGENT_SPECS.items():
+            with self.subTest(agent=agent), self.windows_setup(root):
+                config = home / spec["rel_config"]
+                config.parent.mkdir(parents=True)
+                template = json.loads((ROOT / spec["example"]).read_text(encoding="utf-8"))
+                scripts = []
+                for groups in template[spec["root_key"]].values():
+                    for group in groups:
+                        hook = group["hooks"][0]
+                        relative = shlex.split(hook["command"])[1].split("/path/to/imgskim/")[1]
+                        script = root / relative
+                        scripts.append(script)
+                        hook.pop("commandWindows", None)
+                        hook["command"] = shlex.join(["python3", str(script)])
+                config.write_text(json.dumps(template), encoding="utf-8")
+
+                before = config.read_bytes()
+                preview = imgskim_setup.init_agent_hooks(agent, home_dir=home, dry_run=True)[0]
+                self.assertTrue(preview["changed"])
+                self.assertEqual(preview["update"], [script.name for script in scripts])
+                self.assertFalse(preview["keep"])
+                self.assertFalse(list(config.parent.glob("*.bak.*")))
+                self.assertEqual(imgskim_setup.diagnose_agent_hooks(agent, home_dir=home)[agent]["status"], "legacy")
+                self.assertEqual(config.read_bytes(), before)
+                result = imgskim_setup.init_agent_hooks(agent, home_dir=home)[0]
+                self.assertEqual(Path(result["backup"]).read_bytes(), before)
+                events = json.loads(config.read_text(encoding="utf-8"))[spec["root_key"]]
+                hooks = [hook for groups in events.values() for group in groups for hook in group["hooks"]]
+                self.assertEqual(len(hooks), len(scripts))
+                for hook, script in zip(hooks, scripts):
+                    key = "commandWindows" if agent == "codex" else "command"
+                    self.assertEqual(hook[key], f'py -3 "{script.as_posix()}"')
+                    self.assertEqual(imgskim_setup._hook_script(hook), script)
+                self.assertFalse(imgskim_setup.init_agent_hooks(agent, home_dir=home)[0]["changed"])
+                self.assertEqual(
+                    imgskim_setup.diagnose_agent_hooks(agent, home_dir=home)[agent]["status"], "configured"
+                )
+                removed = imgskim_setup.uninstall_agent_hooks(agent, home_dir=home)[0]
+                self.assertEqual(removed["removed"], len(scripts))
+                self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {})
+
+    def test_windows_hook_matching_preserves_custom_commands(self):
+        root = PureWindowsPath(r"C:\My Apps\imgskim")
+        script = root / "hooks/agy/image_guard.py"
+        with patch.object(shutil, "which", return_value=None):
+            template = imgskim_setup._render_example(ROOT / "examples/agy-hooks.json", root)
+        groups = template["imgskim-guard"]["PreToolUse"]
+        self.assertEqual(groups[0]["hooks"][0]["command"], f'python "{script.as_posix()}"')
+        managed = [
+            {"type": "command", "command": f'python.exe "{script}"'},
+            {"type": "command", "command": rf'"C:\Python 3\python.exe" "{script}"'},
+            {"type": "command", "command": "py", "args": ["-3", str(script)]},
+            {"type": "command", "command": f'python "{script}"', "command_windows": f'py -3 "{script}"'},
+        ]
+        custom = [
+            {"type": "command", "command": f'wrapper python "{script}"'},
+            {"type": "command", "command": f'py -3 "{script}" --custom'},
+            {"type": "command", "command": "python", "args": [str(script), "--custom"]},
+            {"type": "command", "command": f'python "{script}"', "commandWindows": "echo user"},
+            {"type": "command", "command": f'python "{script}"', "args": ["--custom"]},
+        ]
+        config = Path.home() / imgskim_setup.AGENT_SPECS["agy"]["rel_config"]
+        config.parent.mkdir(parents=True)
+        groups[0]["hooks"] = managed + custom
+        config.write_text(json.dumps(template))
+        with self.windows_setup(root, launcher=None):
+            result = imgskim_setup.uninstall_agent_hooks("agy")[0]
+            self.assertEqual(result["removed"], len(managed))
+            kept = json.loads(config.read_text())["imgskim-guard"]["PreToolUse"]
+            self.assertEqual(kept[0]["hooks"], custom)
+            self.assertFalse(imgskim_setup.init_agent_hooks("agy")[0]["changed"])
+
+    def test_windows_claude_passes_shell_expressions_as_literal_paths(self):
+        root = PureWindowsPath("C:/My $HOME/`docs`/imgskim")
+        script = root / "hooks/claude/shrink_read_image.py"
+        previous = {"type": "command", "command": shlex.join(["python3", str(script)]), "timeout": 42}
+        config = Path.home() / ".claude/settings.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [previous]}]}}))
+        with self.windows_setup(root):
+            result = imgskim_setup.init_agent_hooks("claude")[0]
+            self.assertEqual(result["update"], [script.name])
+            merged = json.loads(config.read_text())["hooks"]["PostToolUse"]
+            self.assertEqual(
+                merged[0]["hooks"],
+                [{"type": "command", "command": "py", "args": ["-3", script.as_posix()], "timeout": 42}],
+            )
+            self.assertFalse(imgskim_setup.init_agent_hooks("claude")[0]["changed"])
+            self.assertEqual(imgskim_setup.uninstall_agent_hooks("claude")[0]["removed"], 2)
+            self.assertEqual(json.loads(config.read_text()), {"hooks": {"PostToolUse": [merged[0]]}})
 
     def test_non_posix_cache_degradation(self):
         with patch.object(imgskim_common, "_is_posix", return_value=False):

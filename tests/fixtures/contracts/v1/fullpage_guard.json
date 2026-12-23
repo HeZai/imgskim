@@ -26,6 +26,7 @@
           "fullPage": true
         }
       },
+      "expect_event": "PreToolUse",
       "expect_decision": "deny"
     },
     {
@@ -48,6 +49,7 @@
           "full_page": "true"
         }
       },
+      "expect_event": "PreToolUse",
       "expect_additional_context": true
     },
     {
@@ -60,6 +62,7 @@
           "fullscreen": "1"
         }
       },
+      "expect_event": "PreToolUse",
       "expect_additional_context": true
     }
   ]

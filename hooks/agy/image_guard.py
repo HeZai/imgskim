@@ -27,6 +27,11 @@ def _is_supported_image(path):
     return any(os.path.splitext(p)[1] in MIME_BY_EXT for p in image_paths(path))
 
 
+def _has_resolution(options):
+    value = options.get("MediaResolution")
+    return bool(value.strip() if isinstance(value, str) else value)
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -57,22 +62,23 @@ def main():
         resolved = os.path.join(cwd, resolved)
 
     img_opts = args.get("ImageOptions")
+    if not isinstance(img_opts, dict):
+        img_opts = {}
 
-    # 仅在读图片、未命中 .orig./环境变量旁路且未显式指定 MediaResolution 时介入；显式传 medium/high 永远放行。
+    # 旧版 view_file 在参数顶层指定分辨率，任一位置已设置时不再写入默认值。
     if (
-        _is_supported_image(resolved)
+        not _has_resolution(args)
+        and not _has_resolution(img_opts)
+        and _is_supported_image(resolved)
         and not bypass(resolved)
-        and not (isinstance(img_opts, dict) and img_opts.get("MediaResolution"))
     ):
         res = "medium" if matches_keywords(resolved, get_medium_keywords()) else "low"
-        merged_opts = dict(img_opts) if isinstance(img_opts, dict) else {}
-        merged_opts["MediaResolution"] = res
         print(
             json.dumps(
                 {
                     "decision": "allow",
                     "overwrite": {
-                        "ImageOptions": merged_opts,
+                        "ImageOptions": dict(img_opts, MediaResolution=res),
                     },
                 },
                 ensure_ascii=False,

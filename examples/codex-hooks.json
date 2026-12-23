@@ -7,6 +7,7 @@
           {
             "type": "command",
             "command": "python3 \"/path/to/imgskim/hooks/codex/shrink_view_image.py\"",
+            "commandWindows": "py -3 \"/path/to/imgskim/hooks/codex/shrink_view_image.py\"",
             "timeout": 20,
             "statusMessage": "Compressing image to WebP"
           }
@@ -18,6 +19,7 @@
           {
             "type": "command",
             "command": "python3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
+            "commandWindows": "py -3 \"/path/to/imgskim/hooks/shared/guard_fullpage.py\"",
             "timeout": 5,
             "statusMessage": "Checking fullPage screenshot"
           }

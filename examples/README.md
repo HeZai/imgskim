@@ -16,4 +16,6 @@ sample_home="$(mktemp -d)"
 | [Claude Code](claude-settings-hooks.json) | `.claude/settings.json` | Read、MCP 20 秒，整页保护 5 秒 |
 | [AGY](agy-hooks.json) | `.gemini/config/hooks.json` | 分辨率保护 5 秒 |
 
+Windows 可在仓库根目录运行 `py -3 bin/imgskim --init all --dry-run --json`。如无 `py` 启动器，改用 `python`。遇到自检状态 `legacy` 时，先核对预览中的 `update`。安装器为 Codex 生成 `commandWindows`，手动配置时请将脚本路径写成 `C:/My Tools/imgskim/...` 这样的正斜杠形式。
+
 手动合并时将 `/path/to/imgskim` 替换为本机仓库绝对路径，保留命令中的引号。已有包装、同脚本规则或更短的超时请先核对，避免重复安装。自检结果中的 `clients` 给出配置状态，`trusted` 与 `executed` 为 `unknown` 时需要在客户端确认。详见[三端验证方法](../docs/regression-16.md)。

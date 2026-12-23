@@ -4,9 +4,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from imgskim_common import absolute_directory, atomic_write, unique_json_object
 
@@ -28,22 +29,84 @@ AGENT_SPECS = {
     },
 }
 
+COMMAND_FIELDS = {"command", "commandWindows", "command_windows", "args"}
+
+
+def _command_script(command, args=None):
+    """只识别直接调用一个绝对路径脚本的 Python 命令。"""
+    if not isinstance(command, str):
+        return None
+    if args is None:
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            return None
+    elif isinstance(args, list) and all(isinstance(arg, str) for arg in args):
+        parts = [command, *args]
+    else:
+        return None
+    if len(parts) == 2:
+        exe = PureWindowsPath(parts[0])
+        if parts[0] not in ("python3", "/usr/bin/python3", "python", "python.exe") and not (
+            exe.is_absolute() and exe.name.lower() in ("python.exe", "python3.exe")
+        ):
+            return None
+    elif len(parts) != 3 or parts[:2] != ["py", "-3"]:
+        return None
+    # 模板占位符始终按 POSIX 解析，不能交给 Windows 的 os.path.isabs。
+    win_path = PureWindowsPath(parts[-1])
+    if win_path.is_absolute():
+        return win_path
+    path = PurePosixPath(parts[-1])
+    return path if path.is_absolute() else None
+
 
 def _hook_script(hook):
-    """只识别新旧示例中的 Python 直调命令，保留包装命令和自定义参数。"""
-    if not isinstance(hook, dict) or hook.get("type") != "command" or not isinstance(hook.get("command"), str):
+    """有多个平台命令时，只管理指向同一脚本的条目，保留自定义覆盖。"""
+    if not isinstance(hook, dict) or hook.get("type") != "command":
         return None
-    try:
-        args = shlex.split(hook["command"])
-    except ValueError:
-        return None
-    if len(args) != 2 or args[0] not in ("python3", "/usr/bin/python3"):
-        return None
-    return Path(args[1]) if os.path.isabs(args[1]) else None
+    script = _command_script(hook.get("command"), hook.get("args"))
+    for key in ("commandWindows", "command_windows"):
+        if key in hook and _command_script(hook[key]) != script:
+            return None
+    return script
+
+
+def _script_readable(script):
+    """解析命令时保留原平台路径，只有本机文件检查才用实际路径。"""
+    return Path(script).is_file() and os.access(script, os.R_OK)
+
+
+def _legacy_windows_hook(item, script):
+    """仅升级旧安装器生成的 Windows 命令，不接管自定义参数和平台覆盖。"""
+    return (
+        isinstance(script, PureWindowsPath)
+        and item.get("type") == "command"
+        and not item.keys() & {"args", "commandWindows", "command_windows"}
+        and item["command"] == shlex.join(["python3", str(script)])
+    )
+
+
+def _managed_hook(item, script, template):
+    if _hook_script(item) != script:
+        return False
+    # 同一脚本可有不同的启动器、引号或平台命令，用户改过的超时等设置必须保留。
+    settings = {key: value for key, value in item.items() if key not in COMMAND_FIELDS}
+    if isinstance(script, PureWindowsPath) and settings == {"type": "command"}:
+        return True
+    return settings == {key: value for key, value in template.items() if key not in COMMAND_FIELDS}
 
 
 def _render_example(example_path, repo_root):
     template = json.loads(Path(example_path).read_text(encoding="utf-8"))
+    windows = isinstance(repo_root, PureWindowsPath)
+    launcher = ["py", "-3"] if windows and shutil.which("py") else ["python"]
+    # Windows 上 Claude 使用 Git Bash 或 PowerShell，双引号内仍会展开变量和命令。
+    use_args = (
+        windows
+        and Path(example_path).name == Path(AGENT_SPECS["claude"]["example"]).name
+        and any(char in str(repo_root) for char in "$`")
+    )
     for events in template.values():
         for groups in events.values():
             for group in groups:
@@ -51,8 +114,16 @@ def _render_example(example_path, repo_root):
                     script = _hook_script(hook)
                     if script is None:
                         raise ValueError(f"无法识别 Hook 模板命令：{example_path}")
-                    relative = script.relative_to("/path/to/imgskim")
-                    hook["command"] = shlex.join(["python3", str(repo_root / relative)])
+                    target = (repo_root / script.relative_to("/path/to/imgskim")).as_posix()
+                    hook["command"] = shlex.join(["python3", target])
+                    if not windows:
+                        hook.pop("commandWindows", None)
+                    elif use_args:
+                        hook["command"] = launcher[0]
+                        hook["args"] = [*launcher[1:], target]
+                    else:
+                        key = "commandWindows" if "commandWindows" in hook else "command"
+                        hook[key] = f'{" ".join(launcher)} "{target}"'
     return template
 
 
@@ -104,13 +175,23 @@ def _references(hook, script):
     """静态识别同脚本包装，绝不求值或执行命令。"""
     if hook.get("type") != "command":
         return False
-    try:
-        if str(script) in shlex.split(hook["command"]):
+    paths = {str(script), script.as_posix()}
+    args = hook.get("args")
+    if isinstance(args, list) and any(arg in args for arg in paths):
+        return True
+    for key in ("command", "commandWindows", "command_windows"):
+        command = hook.get(key)
+        if not isinstance(command, str):
+            continue
+        try:
+            if paths.intersection(shlex.split(command)):
+                return True
+        except ValueError:
+            pass
+        # sh -c 等包装会把整个命令放在同一参数，脚本路径仍需有完整边界。
+        if any(re.search(r"""(?:^|[\s"'=])""" + re.escape(p) + r"""(?=$|[\s"';&|)])""", command) for p in paths):
             return True
-    except ValueError:
-        pass
-    # sh -c 等包装会把整个命令放在同一参数，脚本路径仍需有完整边界。
-    return bool(re.search(r"""(?:^|[\s"'=])""" + re.escape(str(script)) + r"""(?=$|[\s"';&|)])""", hook["command"]))
+    return False
 
 
 def _assess(data, key, template):
@@ -134,14 +215,14 @@ def _assess(data, key, template):
             for hook in tpl["hooks"]:
                 script = _hook_script(hook)
                 name = script.name
-                if not script.is_file() or not os.access(script, os.R_OK):
+                if not _script_readable(script):
                     states.add("missing_script")
                     warnings.append(f"{name} 缺失或不可读，请检查仓库位置")
                 matches = []
                 for item in existing:
                     direct = _hook_script(item)
                     if direct and direct != script:
-                        if (direct.name == name or direct.name.startswith(name + ".")) and not direct.is_file():
+                        if (direct.name == name or direct.name.startswith(name + ".")) and not _script_readable(direct):
                             states.add("missing_script")
                             warnings.append(f"{name} 其他配置指向无效路径，请核对安装位置")
                         continue
@@ -151,6 +232,9 @@ def _assess(data, key, template):
                     if direct != script:
                         states.add("wrapped")
                         warnings.append(f"{name} 可能由包装命令调用，请手动核实，已保留原规则")
+                    elif _legacy_windows_hook(item, script):
+                        states.add("legacy")
+                        warnings.append(f"{name} 使用旧版 Windows 命令，请用 --init all --dry-run 预览更新或手动核对")
                     timeout = item.get("timeout")
                     if timeout is not None and (type(timeout) not in (int, float) or timeout < hook["timeout"]):
                         warnings.append(f"{name} 请核对 timeout，示例为 {hook['timeout']} 秒，保留现有设置")
@@ -159,7 +243,7 @@ def _assess(data, key, template):
                     warnings.append(f"{name} 重复配置，请核对同一 matcher 下的命令")
                 (keep if matches else add).append(name)
     status = next(
-        (s for s in ("missing_script", "duplicate", "wrapped") if s in states),
+        (s for s in ("missing_script", "duplicate", "legacy", "wrapped") if s in states),
         "partial" if add and keep else "missing" if add else "configured",
     )
     return dict(
@@ -167,7 +251,7 @@ def _assess(data, key, template):
         add=add,
         keep=keep,
         warnings=warnings,
-        ok=not add and not states.intersection({"missing_script", "duplicate"}),
+        ok=not add and not states.intersection({"missing_script", "duplicate", "legacy"}),
     )
 
 
@@ -196,6 +280,7 @@ def diagnose_agent_hooks(target, *, repo_root=None, home_dir=None):
 
 def _update_section(section, template, uninstall, to_add):
     added = removed = 0
+    updated = []
     for event, templates in template.items():
         groups = section.get(event, [])
         for tpl in templates:
@@ -203,18 +288,21 @@ def _update_section(section, template, uninstall, to_add):
             for hook in tpl["hooks"]:
                 script = _hook_script(hook)
                 if not uninstall:
-                    if not script.is_file() or not os.access(script, os.R_OK):
+                    if not _script_readable(script):
                         raise PermissionError("Hook 脚本缺失或不可读")
                     if script.name in to_add:
                         # 单独追加，避免卸载时无法识别用户原有的空组。
                         section.setdefault(event, groups).append(dict(tpl, hooks=[hook]))
                         added += 1
+                    elif isinstance(script, PureWindowsPath):
+                        existing = (item for group in matches for item in group["hooks"])
+                        for item in existing:
+                            if _legacy_windows_hook(item, script):
+                                item.update({k: v for k, v in hook.items() if k in COMMAND_FIELDS})
+                                updated.append(script.name)
                     continue
                 for group in matches:
-                    # 允许旧版 Python 路径和不同引号，其他设置必须与模板完全一致。
-                    kept = [
-                        h for h in group["hooks"] if _hook_script(h) != script or h != dict(hook, command=h["command"])
-                    ]
+                    kept = [h for h in group["hooks"] if not _managed_hook(h, script, hook)]
                     count = len(group["hooks"]) - len(kept)
                     if not count:
                         continue
@@ -225,7 +313,7 @@ def _update_section(section, template, uninstall, to_add):
                         group["hooks"] = kept
                     if not groups:
                         del section[event]
-    return added, removed
+    return added, removed, updated
 
 
 def _previous_section(path, home, key):
@@ -293,7 +381,7 @@ def _configure(target, repo_root, home_dir, dry_run, uninstall):
             section = data.get(key, {})
             events = set(section)
             assessment = _assess(data, key, template)
-            added, removed = _update_section(section, template, uninstall, assessment["add"])
+            added, removed, updated = _update_section(section, template, uninstall, assessment["add"])
             if added:
                 data[key] = section
             emptied = events - section.keys()
@@ -304,7 +392,7 @@ def _configure(target, repo_root, home_dir, dry_run, uninstall):
                         section[event] = []
                 if not section and previous != {}:
                     del data[key]
-            changed = bool(added or removed)
+            changed = bool(added or removed or updated)
             if changed:
                 parent = next(p for p in path.parents if p.exists())
                 if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
@@ -318,7 +406,9 @@ def _configure(target, repo_root, home_dir, dry_run, uninstall):
         )
         result["warnings"] = assessment["warnings"]
         if not uninstall:
-            result.update(add=assessment["add"], keep=assessment["keep"])
+            result.update(
+                add=assessment["add"], update=updated, keep=[n for n in assessment["keep"] if n not in updated]
+            )
         plans.append((result, path, raw, content))
 
     written = []
