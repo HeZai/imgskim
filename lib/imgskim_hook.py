@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, has_byte_savings, image_limits, record_stats
-from imgskim_core import slim_image
+from imgskim_core import candidate_dimensions, detect_image_format, read_dims, slim_image, source_version
+from imgskim_metadata import preservation_reason
 
 # 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
 HOOK_SECONDS = ENCODE_SECONDS + 2
@@ -27,13 +28,17 @@ def resolve_imgskim():
     return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
 
 
-def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS):
+def _run_external_imgskim(path, options, *, cache_root, deadline, edge):
     """通过外部 CLI 子进程执行压缩，保留 IMGSKIM_BIN 覆盖与超时隔离。"""
     # 旧版 CLI 可能返回收益不足的副本，在当前 Hook 验收后再统计。
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
     env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))), IMGSKIM_STATS="0")
     if cache_root:
         env["IMGSKIM_CACHE_DIR"] = cache_root
     try:
+        before = source_version(os.stat(path))
         output = subprocess.check_output(
             [resolve_imgskim(), path, "--json", *options],
             env=env,
@@ -46,6 +51,20 @@ def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECO
             orig_bytes = os.path.getsize(path)
             new_bytes = os.path.getsize(result["path"])
             if has_byte_savings(orig_bytes, new_bytes) and os.path.isfile(result["path"]):
+                fmt = result.get("mime")
+                if fmt not in ("image/webp", "image/jpeg", "image/png"):
+                    return None
+                candidate = Path(result["path"])
+                if candidate.is_symlink():
+                    return None
+                size = read_dims(path, deadline)
+                dims = candidate_dimensions(candidate, fmt.split("/")[1], size, edge, deadline)
+                if not dims or source_version(os.stat(path)) != before:
+                    return None
+                if "new_dims" in result and result["new_dims"] != list(dims):
+                    return None
+                if "orig_dims" in result and result["orig_dims"] != list(size):
+                    return None
                 # 外部程序可能把完整路径放在编码器名称中，统计仅使用固定名称。
                 encoder = result.get("encoder")
                 if encoder not in ("cwebp", "ffmpeg", "sips"):
@@ -81,6 +100,8 @@ def run_imgskim(
 
     # 若显式配置了 IMGSKIM_BIN 或传入原始 CLI options，则走外部子进程。
     if os.environ.get("IMGSKIM_BIN") or options:
+        if preservation_reason(path, detect_image_format(path)):
+            return None
         cli_opts = list(options)
         if max_edge is not None:
             cli_opts.extend(["--max-edge", str(max_edge)])
@@ -90,7 +111,8 @@ def run_imgskim(
             cli_opts.extend(["--min-bytes", str(min_bytes)])
         if no_resize:
             cli_opts.append("--no-resize")
-        result = _run_external_imgskim(path, cli_opts, cache_root=cache_root, remaining=remaining)
+        edge = None if "--no-resize" in cli_opts else max_edge or image_limits(path)[1]
+        result = _run_external_imgskim(path, cli_opts, cache_root=cache_root, deadline=effective_deadline, edge=edge)
         if track_stats:
             record_stats(result or {"changed": False})
         return result

@@ -2,9 +2,9 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**Stop coding agents from replaying multi-megabyte PNGs on every turn.**
+**Give agents smaller images and keep the originals.**
 
-Prompt Caching saves token cost, not upload bandwidth. Under stateless HTTP replay, inline Base64 screenshots are re-uploaded on every turn — and because images are byte-heavy but token-light, auto-compaction often never triggers before your traffic or request size blows up.
+Clients that replay inline images can include the same image in multiple requests. A local cache hit saves encoding work. Session storage, images present in each request, server-side prompt cache hits, network traffic and billing each need separate measurements.
 
 `imgskim` is a zero-dependency Python 3.9+ CLI and hook pack for **Codex**, **Claude Code**, and **Antigravity (AGY)**. It transparently serves lightweight WebP copies to agents without ever modifying your original files.
 
@@ -21,7 +21,16 @@ Measured locally on macOS (`cwebp 1.6.0`, minimal desktop `PATH`):
 | Claude MCP `take_screenshot` (Base64) | PostToolUse (`shrink`) | `1376×768 → 1280×715` | `2,791 KiB → 231 KiB` | **-91.7%** |
 | Claude MCP `computer-use` (Base64) | PostToolUse (`--no-resize`) | `1376×768 → 1376×768` | `2,791 KiB → 309 KiB` | **-88.9% (coords kept)** |
 
-> **Multi-turn impact (30 turns, 10 images = 255 stateless replays):** raw Retina PNGs `~1.0 GB` → `1280px` WebP `~40 MB` (**-96%**) → combined with subagent isolation `~4.8 MB` (**212× less**).
+### Multi-turn estimate
+
+Assume one request per turn. Add one image on each of the first ten turns and include every image so far on that turn and all later turns through turn 30. First appearances plus replays give **10 + 245 = 255** image occurrences. Use the rounded Retina measurements above, 1024 bytes per KiB and 10⁶ bytes per MB. Each image contributes `4 × ceil(bytes / 3)` ASCII Base64 characters.
+
+| Per image | Binary bytes | Base64 characters | Total binary MB | Total Base64 MB |
+| ---: | ---: | ---: | ---: | ---: |
+| 5,177 KiB | 5,301,248 | 7,068,332 | 1,351.8 | 1,802.4 |
+| 508 KiB | 520,192 | 693,592 | 132.6 | 176.9 |
+
+Estimated binary reduction is **90.2%**. Ten independent sessions with one image occurrence each total 53.0 → 5.2 MB binary or 70.7 → 6.9 MB Base64. This excludes framing, transport compression, retries and client transformations. Cloud traffic, charges and prompt cache hits remain unknown. The first result of built-in Codex image generation does not go through this project's `view_image` hook. See the [client regression record](docs/regression-16.md).
 
 ## What's Included & Agent Hook Scope
 
@@ -67,7 +76,9 @@ git clone https://github.com/HeZai/imgskim.git ~/app/imgskim
 
 `install.sh` checks Python 3.9+ and `PATH`, preserves existing files/symlinks, and supports `--dry-run`, `--uninstall`, and optional `--init codex|claude|agy|all`.
 
-3. **Enable hooks** — either preview and merge automatically (idempotent, creates a `.bak.*` backup, preserves existing user config):
+Use `--uninstall --init all` to remove this checkout's CLI link and managed hooks together. Put `--dry-run` before or after `--init TARGET` in either direction to preview without creating directories, changing permissions, updating links, editing configs or making backups. Missing, empty or unknown targets and options in the target position fail before changes.
+
+3. **Enable hooks** — preview and merge idempotently.
 
 ```bash
 imgskim --init all --dry-run
@@ -75,6 +86,10 @@ imgskim --init all
 # To revert only imgskim hooks later:
 imgskim --uninstall all --dry-run
 ```
+
+CLI option `--home-dir DIR` sets the configuration home for initialization, removal and per-client checks. Omit it for your home directory. An explicit empty value fails. All selected targets undergo structural, path and conflict checks before changes. Existing empty groups, wrappers and commands from other checkouts are preserved. Preview lists additions, retained scripts or removal counts. Check wrapper and short timeout warnings manually. No configured commands run and no timeout is adjusted. Examples allow 20 seconds for image processing and 5 for lightweight guards.
+
+Each file is replaced atomically after a private sibling backup (`.bak.*`, 0600) of any previous version. A write failure reports the affected client, completed clients and backups. Earlier changes remain in place. To restore them, review and copy each backup over its corresponding config. Use `--uninstall` to remove managed entries from newly created files that had no previous version.
 
 Or manually merge the snippets in [`examples/`](./examples/) (replace `/path/to/imgskim` with your clone path):
 
@@ -87,7 +102,11 @@ Or manually merge the snippets in [`examples/`](./examples/) (replace `/path/to/
 
 ```bash
 imgskim --doctor
+imgskim --doctor all --json
+imgskim --doctor codex --home-dir ./sandbox
 ```
+
+The basic check covers local scripts, encoders and cache without requiring client installations. Select `codex`, `claude`, `agy` or `all` to check configuration as well. Missing, incomplete, unreadable, invalid or duplicate entries and broken scripts produce a nonzero exit. A `wrapped` result requires manual verification. Host trust and execution remain `unknown`. Follow the per-client hints to inspect hooks and actual images. No trust is granted.
 
 ## CLI Usage
 
@@ -133,6 +152,10 @@ The [synthetic regression samples](tests/png_samples.py) were measured on macOS 
 
 The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/3) measured 143.9 → 203.9 → 98.5 KiB in about 225 ms. Results vary by image, encoder build, and machine.
 
+### Orientation and animation
+
+JPEGs with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged JPEGs remain eligible. GIF, PNG and WebP transcoding is limited to confirmed static images. Multi-frame GIFs, APNGs, animated WebPs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
+
 ## Configuration & Bypass
 
 - **Per-file bypass:** include `.orig.` in the filename (e.g. `frame.orig.png`), including symlink targets.
@@ -148,12 +171,17 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 | `IMGSKIM_EXTRA_KEYWORDS` | *(empty)* | Extra keywords added to both detail tier & AGY `medium` |
 | `IMGSKIM_BYPASS` | `0` | Set to `1` to temporarily bypass compression across CLI & hooks |
 | `IMGSKIM_MCP_MODE` | `shrink` | Set `offload` to save each MCP image to a private file (`0600`) |
-| `IMGSKIM_MCP_MIN_B64` | `180000` | Minimum Base64 length before shrinking MCP images |
+| `IMGSKIM_MCP_MIN_B64` | `180000` | Inclusive per-image Base64 character threshold for compression. Saving files is independent of this threshold. |
 | `IMGSKIM_MCP_CONCURRENCY` | `4` | Max concurrent workers (`1..8`) for multi-image MCP responses |
 | `IMGSKIM_FULLPAGE_ACTION` | `block` | Set `warn` to add a hint instead of denying inline `fullPage` captures |
 | `IMGSKIM_BIN` | *(in-process)* | Optional override to force hooks to invoke an external `imgskim` binary |
 | `IMGSKIM_DEBUG` | `0` | Set to `1` (or pass `--debug`) for redacted diagnostics on `stderr` |
 | `IMGSKIM_STATS` | `0` | Set to `1` to record local aggregate byte-savings counters only |
+| `IMGSKIM_STATS_DIR` | Private cache directory | Exact directory for `stats.json` and `.stats.lock` |
+
+Collection is opt-in. Updates and resets share a lock. Complete, valid legacy aggregates are accepted. Conflicting files, links and unsafe directories are preserved with a warning. Choose a dedicated private directory to resolve a conflict. Both `--stats` and `--reset-stats` exit nonzero on conflicts. Stats store no paths, images or cloud costs. Debugging is off by default. Events, reasons and short path digests go to stderr without filenames, URIs or arbitrary MIME values.
+
+MCP `shrink` keeps malformed image blocks. In `offload` mode, bypassed, below-threshold or unprofitable images retain their original response bytes on disk. Unknown MIME types use `.bin`. Missing data, invalid Base64 and write failures produce error text only. Other blocks remain in order.
 
 ### Legacy Environment Variables (Backward Compatible)
 
@@ -167,9 +195,13 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 
 ## Cache Cleanup
 
-The CLI and Codex reuse qualifying copies for unchanged local files. By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
+The CLI and Codex key local copies by path, content digest, dimensions, quality, resizing policy and encoder. Replacing a file without changing size or timestamps still invalidates the old copy. If a source change is detected during processing, the original path is returned. Both cache hits and fresh candidates must pass format, decoding, dimension and savings checks. A damaged entry is rebuilt within the existing budget or the input is kept.
+
+By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
 
 **Automatic cleanup is off by default.** By default, `imgskim` stores private copies in a user-private cache root (`XDG_CACHE_HOME`, `~/Library/Caches`, or `~/.cache`, falling back to the system temp directory) under `imgskim-<UID>/` with directory mode `0700` and file mode `0600` (with safe non-POSIX degradation). Set `IMGSKIM_CACHE_DIR` to choose a custom parent directory.
+
+An unusable, unwritable or unsafe default root falls back to the same private directory name under the system temp root. Invalid explicit roots or managed directories with symlinks, unsafe ownership or permissions are rejected. Inline processing may still use a private temporary directory for that invocation. Failed persistent offloads return text only. Status, diagnostics and previews never create probe directories.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -179,6 +211,8 @@ The CLI and Codex reuse qualifying copies for unchanged local files. By default,
 | `IMGSKIM_CACHE_DIR` | User cache root | Custom parent directory for the private `imgskim-<UID>/` cache |
 
 Automatic cleanup caps each call at `IMGSKIM_CACHE_SCAN_LIMIT` managed-file `stat()` checks and up to 50 expired managed (`skim-` / `mcp-`) regular-file removals, advancing a cursor so large directories continuously make forward progress (resuming from the saved offset still enumerates prior entries via `os.scandir` without calling `stat()`). Multi-image MCP offload runs cleanup at most once per batch. Originals, unrelated files, symlinks, and subdirectories are never touched.
+
+The first batch item that reaches the cache triggers cleanup, protecting all batch inputs and aliases. Manual cleanup reports removed, remaining and failed counts. Concurrent disappearances count neither as removals nor failures. Inspection, deletion or cursor errors produce a nonzero exit. Unknown remaining counts use JSON `null`. Preview leaves files and the cursor untouched.
 
 ## Local Development, Linting & Pre-commit
 

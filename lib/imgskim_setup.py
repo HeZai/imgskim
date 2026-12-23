@@ -7,6 +7,8 @@ import stat
 import time
 from pathlib import Path
 
+from imgskim_common import atomic_write
+
 AGENT_SPECS = {
     "codex": {
         "example": "examples/codex-hooks.json",
@@ -53,66 +55,175 @@ def _render_example(example_path, repo_root):
     return template
 
 
-def _merge_event_groups(existing_groups, template_groups):
-    """将模板 Hook 幂等合并进已有事件组，保留所有非 imgskim 用户配置。"""
-    merged = [dict(g) if isinstance(g, dict) else g for g in existing_groups]
-    changed = False
-
-    for tpl_group in template_groups:
-        matcher = tpl_group.get("matcher")
-        tpl_hooks = tpl_group.get("hooks") or []
-        matches = [
-            grp
-            for grp in merged
-            if isinstance(grp, dict) and grp.get("matcher") == matcher and isinstance(grp.get("hooks"), list)
-        ]
-        if not matches:
-            merged.append(json.loads(json.dumps(tpl_group)))
-            changed = True
-            continue
-        installed = {_hook_script(h) for grp in matches for h in grp["hooks"]}
-        for hook in tpl_hooks:
-            script = _hook_script(hook)
-            if script not in installed:
-                matches[0]["hooks"].append(dict(hook))
-                installed.add(script)
-                changed = True
-
-    return merged, changed
-
-
-def _remove_imgskim_groups(existing_groups, template_groups):
-    """仅移除由 imgskim 管理的 Hook 条目，保留用户的其他配置。"""
-    kept_groups = []
-    removed_count = 0
-    for grp in existing_groups:
-        if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
-            kept_groups.append(grp)
-            continue
-        managed = {
-            _hook_script(hook)
-            for template in template_groups
-            if template.get("matcher") == grp.get("matcher")
-            for hook in template["hooks"]
-        }
-        kept_hooks = [h for h in grp["hooks"] if _hook_script(h) not in managed]
-        removed_count += len(grp["hooks"]) - len(kept_hooks)
-        if kept_hooks or not grp["hooks"]:
-            new_grp = dict(grp)
-            new_grp["hooks"] = kept_hooks
-            kept_groups.append(new_grp)
-    return kept_groups, removed_count
+def _read_config(path, home, key):
+    """拒绝穿越配置子目录链接，在内存中验证目标事件的完整结构。"""
+    for parent in path.parents:
+        if parent == home:
+            break
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise PermissionError("配置父目录无效或为软链接")
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return {}, None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise PermissionError("配置必须是独立普通文件")
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("无法解析 JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get(key, {}), dict):
+        raise ValueError(f"配置顶层和 {key} 必须为 JSON 对象")
+    for groups in data.get(key, {}).values():
+        if not isinstance(groups, list):
+            raise ValueError("事件必须为数组")
+        for group in groups:
+            if (
+                not isinstance(group, dict)
+                or not isinstance(group.get("hooks"), list)
+                or not isinstance(group.get("matcher", ""), str)
+            ):
+                raise ValueError("Hook 组格式错误")
+            for hook in group["hooks"]:
+                if not isinstance(hook, dict) or not isinstance(hook.get("type"), str):
+                    raise ValueError("Hook 条目格式错误")
+                if hook["type"] == "command" and (
+                    not isinstance(hook.get("command"), str) or not hook["command"].strip()
+                ):
+                    raise ValueError("Hook 命令格式错误")
+    return data, raw
 
 
-def _write_backup(config_path):
+def _references(hook, script):
+    """静态识别同脚本包装，绝不求值或执行命令。"""
+    if hook.get("type") != "command":
+        return False
+    try:
+        if str(script) in shlex.split(hook["command"]):
+            return True
+    except ValueError:
+        pass
+    return str(script) in hook["command"]
+
+
+def _assess(data, key, template):
+    """按示例逐项列出需添加和需保留的脚本，不回显用户命令。"""
+    sections = [data.get(key, {})]
+    if key == "imgskim-guard":
+        sections.extend(value for name, value in data.items() if name != key and isinstance(value, dict))
+    add, keep, warnings = [], [], []
+    states = set()
+    for event, templates in template.items():
+        for tpl in templates:
+            existing = [
+                h
+                for section in sections
+                if isinstance(section.get(event), list)
+                for g in section[event]
+                if isinstance(g, dict) and g.get("matcher") == tpl["matcher"] and isinstance(g.get("hooks"), list)
+                for h in g["hooks"]
+                if isinstance(h, dict) and isinstance(h.get("command"), str)
+            ]
+            for hook in tpl["hooks"]:
+                script = _hook_script(hook)
+                name = script.name
+                if not script.is_file() or not os.access(script, os.R_OK):
+                    states.add("missing_script")
+                    warnings.append(f"{name} 缺失或不可读，请检查仓库位置")
+                matches = []
+                for item in existing:
+                    direct = _hook_script(item)
+                    if direct and direct != script and direct.name == name and not direct.is_file():
+                        states.add("missing_script")
+                        warnings.append(f"{name} 其他配置指向无效路径，请核对安装位置")
+                    if not _references(item, script):
+                        continue
+                    matches.append(item)
+                    if direct != script:
+                        states.add("wrapped")
+                        warnings.append(f"{name} 可能由包装命令调用，请手动核实，已保留原规则")
+                    timeout = item.get("timeout")
+                    if timeout is not None and (type(timeout) not in (int, float) or timeout < hook["timeout"]):
+                        warnings.append(f"{name} 请核对 timeout，示例为 {hook['timeout']} 秒，保留现有设置")
+                if len(matches) > 1:
+                    states.add("duplicate")
+                    warnings.append(f"{name} 重复配置，请核对同一 matcher 下的命令")
+                (keep if matches else add).append(name)
+    status = next(
+        (s for s in ("missing_script", "duplicate", "wrapped") if s in states),
+        "partial" if add and keep else "missing" if add else "configured",
+    )
+    return dict(
+        status=status,
+        add=add,
+        keep=keep,
+        warnings=warnings,
+        ok=not add and not states.intersection({"missing_script", "duplicate"}),
+    )
+
+
+def diagnose_agent_hooks(target, *, repo_root=None, home_dir=None):
+    """只读诊断静态配置。宿主信任和实际改写必须在客户端核实。"""
+    checks = {}
+    hints = {
+        "codex": "在 Codex 的 /hooks 中核对启用与信任，用 view_image 检查实际路径",
+        "claude": "在 Claude Code 的 /hooks 中核对规则，检查 Read 和 MCP 实际返回",
+        "agy": "在 AGY 核对启用状态及 read_file 的 MediaResolution 和会话媒体",
+    }
+    for agent, home, path, key, template in _locations(target, repo_root, home_dir):
+        try:
+            data, _ = _read_config(path, home, key)
+            info = _assess(data, key, template)
+        except (OSError, ValueError) as exc:
+            info = dict(
+                status="invalid" if isinstance(exc, ValueError) else "unreadable",
+                ok=False,
+                warnings=["请检查配置结构、路径和读取权限"],
+            )
+        checks[agent] = dict(info, trusted="unknown", executed="unknown", hint=hints[agent])
+    return checks
+
+
+def _update_section(section, template, uninstall, to_add):
+    added = removed = 0
+    for event, templates in template.items():
+        groups = section.get(event, [])
+        for tpl in templates:
+            matches = [group for group in groups if group.get("matcher") == tpl["matcher"]]
+            for hook in tpl["hooks"]:
+                script = _hook_script(hook)
+                if not uninstall:
+                    if not script.is_file() or not os.access(script, os.R_OK):
+                        raise PermissionError("Hook 脚本缺失或不可读")
+                    if script.name in to_add:
+                        # 单独追加，避免卸载时无法识别用户原有的空组。
+                        section.setdefault(event, groups).append(dict(tpl, hooks=[hook]))
+                        added += 1
+                    continue
+                for group in matches:
+                    kept = [h for h in group["hooks"] if _hook_script(h) != script or h.keys() - hook.keys()]
+                    count = len(group["hooks"]) - len(kept)
+                    if not count:
+                        continue
+                    removed += count
+                    if not kept and not group.keys() - tpl.keys():
+                        groups.remove(group)
+                    else:
+                        group["hooks"] = kept
+                    if not groups:
+                        del section[event]
+    return added, removed
+
+
+def _write_backup(config_path, content):
     """修改已有配置文件前先创建带时间戳的私有备份。"""
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     backup = config_path.with_name(f"{config_path.name}.bak.{stamp}")
     counter = 1
-    while backup.exists():
+    while backup.exists() or backup.is_symlink():
         backup = config_path.with_name(f"{config_path.name}.bak.{stamp}.{counter}")
         counter += 1
-    content = config_path.read_bytes()
     fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -123,26 +234,6 @@ def _write_backup(config_path):
     return backup
 
 
-def _atomic_write_json(config_path, data):
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = config_path.with_name(f".{config_path.name}.{os.getpid()}.tmp")
-    raw = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    mode = 0o600
-    if config_path.exists():
-        try:
-            mode = stat.S_IMODE(config_path.stat().st_mode)
-        except OSError:
-            mode = 0o600
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(raw)
-    except OSError:
-        tmp.unlink(missing_ok=True)
-        raise
-    os.replace(tmp, config_path)
-
-
 def _resolve_targets(target):
     if target == "all":
         return ["codex", "claude", "agy"]
@@ -151,128 +242,78 @@ def _resolve_targets(target):
     raise ValueError(f"不支持的 Agent 目标：{target}（可选：codex, claude, agy, all）")
 
 
-def init_agent_hooks(target, *, repo_root=None, home_dir=None, dry_run=False):
-    """为指定 Agent 幂等合并 imgskim Hook 配置。"""
+def _locations(target, repo_root, home_dir):
+    if home_dir is not None and not str(home_dir).strip():
+        raise ValueError("--home-dir 不能为空")
     root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parents[1]
-    home = Path(home_dir).expanduser().resolve() if home_dir else Path.home().resolve()
-    results = []
-
+    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
     for agent in _resolve_targets(target):
         spec = AGENT_SPECS[agent]
-        config_path = home / spec["rel_config"]
-        root_key = spec["root_key"]
-        template = _render_example(root / spec["example"], root)
-
-        if config_path.is_symlink():
-            raise PermissionError(f"拒绝修改软链接配置文件：{config_path}")
-
-        if config_path.exists():
-            current = json.loads(config_path.read_text(encoding="utf-8"))
-            if not isinstance(current, dict):
-                raise ValueError(f"配置文件顶层必须为 JSON 对象：{config_path}")
-        else:
-            current = {}
-
-        updated = json.loads(json.dumps(current))
-        section = updated.get(root_key)
-        if section is None:
-            section = {}
-        elif not isinstance(section, dict):
-            raise ValueError(f"配置字段 {root_key} 必须为 JSON 对象：{config_path}")
-
-        changed = False
-        for event_name, tpl_groups in template[root_key].items():
-            existing_groups = section.get(event_name)
-            if existing_groups is None:
-                existing_groups = []
-            elif not isinstance(existing_groups, list):
-                raise ValueError(f"配置字段 {root_key}.{event_name} 必须为数组：{config_path}")
-            merged, event_changed = _merge_event_groups(existing_groups, tpl_groups)
-            section[event_name] = merged
-            changed = changed or event_changed
-
-        updated[root_key] = section
-        backup_path = None
-        if changed and not dry_run:
-            if config_path.exists():
-                backup_path = str(_write_backup(config_path))
-            _atomic_write_json(config_path, updated)
-
-        results.append(
-            {
-                "agent": agent,
-                "config": str(config_path),
-                "changed": changed,
-                "dry_run": bool(dry_run),
-                "backup": backup_path,
-            }
+        yield (
+            agent,
+            home,
+            home / spec["rel_config"],
+            spec["root_key"],
+            _render_example(root / spec["example"], root)[spec["root_key"]],
         )
-    return results
+
+
+def _configure(target, repo_root, home_dir, dry_run, uninstall):
+    plans = []
+    for agent, home, path, key, template in _locations(target, repo_root, home_dir):
+        try:
+            data, raw = _read_config(path, home, key)
+            section = data.get(key, {})
+            assessment = _assess(data, key, template)
+            added, removed = _update_section(section, template, uninstall, assessment["add"])
+            if added:
+                data[key] = section
+            if removed and not section:
+                del data[key]
+            changed = bool(added or removed)
+            if changed:
+                parent = next(p for p in path.parents if p.exists())
+                if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+                    raise PermissionError("配置目录不可写")
+            content = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        except (OSError, ValueError) as exc:
+            raise type(exc)(f"[{agent}] 预检失败，配置尚未更改。{path} {exc}") from exc
+        result: dict = dict(
+            agent=agent, config=str(path), changed=changed, dry_run=dry_run, backup=None, added=added, removed=removed
+        )
+        result["warnings"] = assessment["warnings"]
+        if not uninstall:
+            result.update(add=assessment["add"], keep=assessment["keep"])
+        plans.append((result, path, raw, content))
+
+    written = []
+    backups = []
+    for result, path, raw, content in plans:
+        if dry_run or not result["changed"]:
+            continue
+        try:
+            if raw is not None:
+                if path.is_symlink() or path.read_bytes() != raw:
+                    raise PermissionError("配置在预检后发生变化")
+                result["backup"] = str(_write_backup(path, raw))
+                backups.append(result["backup"])
+            elif path.is_symlink() or path.exists():
+                raise FileExistsError("配置在预检后出现")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, content)
+            written.append(result["agent"])
+        except OSError as exc:
+            raise OSError(
+                f"[{result['agent']}] 写入失败 {path} ({exc})。已写入 {', '.join(written) or '无'}。可恢复备份 {', '.join(backups) or '无'}"
+            ) from exc
+    return [result for result, *_ in plans]
+
+
+def init_agent_hooks(target, *, repo_root=None, home_dir=None, dry_run=False):
+    """预检后为指定客户端添加缺失的 Hook。"""
+    return _configure(target, repo_root, home_dir, dry_run, uninstall=False)
 
 
 def uninstall_agent_hooks(target, *, repo_root=None, home_dir=None, dry_run=False):
-    """从指定 Agent 配置中安全移除 imgskim Hook 条目，保留所有用户配置。"""
-    root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parents[1]
-    home = Path(home_dir).expanduser().resolve() if home_dir else Path.home().resolve()
-    results = []
-
-    for agent in _resolve_targets(target):
-        spec = AGENT_SPECS[agent]
-        config_path = home / spec["rel_config"]
-        root_key = spec["root_key"]
-
-        if config_path.is_symlink():
-            raise PermissionError(f"拒绝修改软链接配置文件：{config_path}")
-
-        if not config_path.exists():
-            results.append(
-                {
-                    "agent": agent,
-                    "config": str(config_path),
-                    "changed": False,
-                    "removed": 0,
-                    "dry_run": bool(dry_run),
-                    "backup": None,
-                }
-            )
-            continue
-
-        current = json.loads(config_path.read_text(encoding="utf-8"))
-        if not isinstance(current, dict):
-            raise ValueError(f"配置文件顶层必须为 JSON 对象：{config_path}")
-
-        updated = json.loads(json.dumps(current))
-        section = updated.get(root_key)
-        removed_total = 0
-        if isinstance(section, dict):
-            template = _render_example(root / spec["example"], root)
-            for event_name, tpl_groups in template[root_key].items():
-                groups = section.get(event_name)
-                if not isinstance(groups, list) or not groups:
-                    continue
-                kept, removed = _remove_imgskim_groups(groups, tpl_groups)
-                removed_total += removed
-                if kept:
-                    section[event_name] = kept
-                else:
-                    del section[event_name]
-            if not section:
-                del updated[root_key]
-
-        changed = removed_total > 0
-        backup_path = None
-        if changed and not dry_run:
-            backup_path = str(_write_backup(config_path))
-            _atomic_write_json(config_path, updated)
-
-        results.append(
-            {
-                "agent": agent,
-                "config": str(config_path),
-                "changed": changed,
-                "removed": removed_total,
-                "dry_run": bool(dry_run),
-                "backup": backup_path,
-            }
-        )
-    return results
+    """预检后只删除本仓库管理的 Hook。"""
+    return _configure(target, repo_root, home_dir, dry_run, uninstall=True)

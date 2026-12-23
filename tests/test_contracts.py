@@ -64,7 +64,7 @@ def substitute_placeholders(obj, mapping):
     return obj
 
 
-class ContractAndRegressionTests(unittest.TestCase):
+class IsolatedCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="isk-reg-")
         self.addCleanup(temp.cleanup)
@@ -90,6 +90,8 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.local_png = self.cwd / "screen.png"
         self.local_png.write_bytes(self.png_bytes)
 
+
+class ContractAndRegressionTests(IsolatedCase):
     # --- Group 1: Versioned 3-agent contract fixtures ---
     def test_contract_fixtures_v1(self):
         placeholders = {
@@ -129,6 +131,10 @@ class ContractAndRegressionTests(unittest.TestCase):
                     if "expect_mime" in case:
                         self.assertEqual(
                             out["hookSpecificOutput"]["updatedToolOutput"]["file"]["type"], case["expect_mime"]
+                        )
+                    if case.get("expect_first_type"):
+                        self.assertEqual(
+                            out["hookSpecificOutput"]["updatedToolOutput"][0]["type"], case["expect_first_type"]
                         )
                     if case.get("expect_is_dict_response"):
                         self.assertIsInstance(out["hookSpecificOutput"]["updatedToolOutput"], dict)
@@ -403,14 +409,15 @@ class ContractAndRegressionTests(unittest.TestCase):
         image = cache / f"mcp-{'a' * 32}.png"
         image.write_bytes(self.png_bytes)
         stats = cache / "stats.json"
-        stats.write_text('{"total_runs": 4}')
+        legacy = '{"total_runs":4,"changed_runs":0,"orig_bytes":0,"new_bytes":0,"saved_bytes":0,"by_encoder":{}}'
+        stats.write_text(legacy)
         cursor = cache / ".cleanup-cursor"
         cursor.write_text("7")
         for action in (("--cache-clean", "--all"), ("--reset-stats",)):
             with self.subTest(action=action):
                 result = json.loads(invoke_script(CLI, *action, "--dry-run", "--json").stdout)
                 self.assertEqual(image.read_bytes(), self.png_bytes)
-                self.assertEqual(stats.read_text(), '{"total_runs": 4}')
+                self.assertEqual(stats.read_text(), legacy)
                 self.assertEqual(cursor.read_text(), "7")
                 self.assertTrue(result["dry_run"])
                 if action[0] == "--cache-clean":

@@ -1,0 +1,19 @@
+# 三端配置示例
+
+直接运行以下命令，可在独立目录检查当前仓库路径渲染后的规则。第一条只预览。第二条仅写入临时配置，第三条对照模板检查配置，不启动客户端。退出临时环境后可自行清理示例目录。
+
+```bash
+sample_home="$(mktemp -d)"
+./bin/imgskim --init all --home-dir "$sample_home" --dry-run
+./bin/imgskim --init all --home-dir "$sample_home"
+./bin/imgskim --doctor all --home-dir "$sample_home" --json
+./bin/imgskim --uninstall all --home-dir "$sample_home" --dry-run
+```
+
+| 配置片段 | 客户端配置 | 示例超时 |
+| --- | --- | --- |
+| [Codex](codex-hooks.json) | `.codex/hooks.json` | 读图 20 秒，整页保护 5 秒 |
+| [Claude Code](claude-settings-hooks.json) | `.claude/settings.json` | Read、MCP 20 秒，整页保护 5 秒 |
+| [AGY](agy-hooks.json) | `.gemini/config/hooks.json` | 分辨率保护 5 秒 |
+
+手动合并时将 `/path/to/imgskim` 替换为本机仓库绝对路径，保留命令中的引号。已有包装、同脚本规则或更短的超时请先核对，避免重复安装。自检结果中的 `clients` 给出配置状态，`trusted` 与 `executed` 为 `unknown` 时需要在客户端确认。详见[三端验证方法](../docs/regression-16.md)。

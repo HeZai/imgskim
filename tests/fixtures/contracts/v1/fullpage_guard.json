@@ -5,6 +5,21 @@
   "source": "Claude Code & Codex shared PreToolUse fullPage screenshot guard",
   "cases": [
     {
+      "name": "invalid_top_level_passes_through",
+      "input": ["fullPage"],
+      "expect_empty": true
+    },
+    {
+      "name": "malformed_tool_input_passes_through",
+      "input": {"tool_input": "fullPage"},
+      "expect_empty": true
+    },
+    {
+      "name": "object_disk_path_does_not_disable_guard",
+      "input": {"tool_input": {"fullPage": true, "filePath": {"secret": "NEVERPRINT"}}},
+      "expect_decision": "deny"
+    },
+    {
       "name": "inline_fullpage_denied_by_default",
       "input": {
         "tool_input": {

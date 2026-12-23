@@ -55,34 +55,46 @@ def _is_image_block(block):
     return isinstance(block, dict) and block.get("type") == "image"
 
 
+def _notice(block, message):
+    # 保留协议附属字段，避免将原图片、未知 MIME 或异常对象带入文本。
+    meta = {key: block[key] for key in ("annotations", "_meta") if key in block}
+    return {"type": "text", "text": f"[imgskim：{message}]", **meta}
+
+
 def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cache_error=False):
-    """处理单个图片块，异常字段或未知格式安全回退为原块。"""
+    """串行和并发路径使用同一单块失败策略。"""
     if not _is_image_block(block):
         return block
+    try:
+        return _process_image(block, no_resize, deadline, offload_cache, offload_cache_error)
+    except (OSError, TypeError, ValueError):
+        return _notice(block, "图片处理失败，无法落盘") if MODE == "offload" else block
 
+
+def _process_image(block, no_resize, deadline, offload_cache, offload_cache_error):
     # 同时兼容 Anthropic ImageBlock(source.data) 与 MCP 原始 ImageContent(data)。
     source = block.get("source")
     anthropic = isinstance(source, dict) and source.get("type") == "base64"
     image = source if anthropic else block
     mime_key = "media_type" if anthropic else "mimeType"
     b64 = image.get("data")
-    mime = image.get(mime_key) or "image/png"
-    if not isinstance(b64, str) or not isinstance(mime, str):
-        return block
+    mime = image.get(mime_key)
+    if not isinstance(b64, str) or not b64:
+        return _notice(block, "缺少图片数据，无法落盘") if MODE == "offload" else block
 
     # 未知图片格式在 shrink 模式下安全放行。
-    known_mime = mime.lower() in EXT_BY_MIME
+    known_mime = isinstance(mime, str) and mime.lower() in EXT_BY_MIME
     if not known_mime and MODE != "offload":
         return block
 
-    shrink = known_mime and len(b64) > MIN_B64_LEN and not is_env_bypassed()
+    shrink = known_mime and len(b64) >= MIN_B64_LEN and not is_env_bypassed()
     if not shrink and MODE != "offload":
         return block
     try:
         raw = base64.b64decode(b64, validate=True)
     except ValueError:
         if MODE == "offload":
-            return {"type": "text", "text": "[imgskim：图片 Base64 无效，无法落盘]"}
+            return _notice(block, "图片 Base64 无效，无法落盘")
         return block
 
     result = None
@@ -102,8 +114,8 @@ def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cac
         if shrink:
             record_stats(result[1] if saved and result else {"changed": False})
         if not saved:
-            return {"type": "text", "text": "[imgskim：图片落盘失败，请检查缓存目录权限和剩余空间]"}
-        return {"type": "text", "text": f"[imgskim：图片已保存至 {saved}]"}
+            return _notice(block, "图片落盘失败，请检查缓存目录权限和剩余空间")
+        return _notice(block, f"图片已保存至 {saved}")
     if not result:
         return block
 
@@ -140,10 +152,7 @@ def process_blocks(blocks, no_resize, deadline):
             for idx in image_indices
         }
         for idx in image_indices:
-            try:
-                updated[idx] = futures[idx].result()
-            except (OSError, ValueError):
-                updated[idx] = blocks[idx]
+            updated[idx] = futures[idx].result()
     return updated
 
 

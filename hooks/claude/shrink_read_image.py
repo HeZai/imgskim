@@ -65,7 +65,7 @@ def main():
     # 先校验 MIME，未知格式直接安全放行，不尝试解码。
     mime = file_obj.get("type")
     if not isinstance(mime, str) or mime.lower() not in EXT_BY_MIME:
-        debug_log("claude_read_skip_unknown_mime", mime=str(mime))
+        debug_log("claude_read_skip_unknown_mime", reason="unknown" if isinstance(mime, str) else "invalid_type")
         return
     b64_str = file_obj.get("base64")
     if not isinstance(b64_str, str) or not b64_str:
