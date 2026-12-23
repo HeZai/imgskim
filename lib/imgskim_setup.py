@@ -2,12 +2,13 @@
 
 import json
 import os
+import re
 import shlex
 import stat
 import time
 from pathlib import Path
 
-from imgskim_common import atomic_write
+from imgskim_common import absolute_directory, atomic_write, unique_json_object
 
 AGENT_SPECS = {
     "codex": {
@@ -70,7 +71,9 @@ def _read_config(path, home, key):
         raise PermissionError("配置必须是独立普通文件")
     raw = path.read_bytes()
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=unique_json_object)
+        # 诊断和预检都拒绝不可写回 UTF-8 JSON 的代理字符和非有限数值。
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, RecursionError) as exc:
         raise ValueError("无法解析 JSON") from exc
     if not isinstance(data, dict) or not isinstance(data.get(key, {}), dict):
@@ -88,6 +91,8 @@ def _read_config(path, home, key):
             for hook in group["hooks"]:
                 if not isinstance(hook, dict) or not isinstance(hook.get("type"), str):
                     raise ValueError("Hook 条目格式错误")
+                if "timeout" in hook and type(hook["timeout"]) not in (int, float):
+                    raise ValueError("Hook timeout 必须为数字")
                 if hook["type"] == "command" and (
                     not isinstance(hook.get("command"), str) or not hook["command"].strip()
                 ):
@@ -104,7 +109,8 @@ def _references(hook, script):
             return True
     except ValueError:
         pass
-    return str(script) in hook["command"]
+    # sh -c 等包装会把整个命令放在同一参数，脚本路径仍需有完整边界。
+    return bool(re.search(r"""(?:^|[\s"'=])""" + re.escape(str(script)) + r"""(?=$|[\s"';&|)])""", hook["command"]))
 
 
 def _assess(data, key, template):
@@ -134,10 +140,12 @@ def _assess(data, key, template):
                 matches = []
                 for item in existing:
                     direct = _hook_script(item)
-                    if direct and direct != script and direct.name == name and not direct.is_file():
-                        states.add("missing_script")
-                        warnings.append(f"{name} 其他配置指向无效路径，请核对安装位置")
-                    if not _references(item, script):
+                    if direct and direct != script:
+                        if (direct.name == name or direct.name.startswith(name + ".")) and not direct.is_file():
+                            states.add("missing_script")
+                            warnings.append(f"{name} 其他配置指向无效路径，请核对安装位置")
+                        continue
+                    if not direct and not _references(item, script):
                         continue
                     matches.append(item)
                     if direct != script:
@@ -171,8 +179,9 @@ def diagnose_agent_hooks(target, *, repo_root=None, home_dir=None):
         "claude": "在 Claude Code 的 /hooks 中核对规则，检查 Read 和 MCP 实际返回",
         "agy": "在 AGY 核对启用状态及 read_file 的 MediaResolution 和会话媒体",
     }
-    for agent, home, path, key, template in _locations(target, repo_root, home_dir):
+    for agent in _resolve_targets(target):
         try:
+            home, path, key, template = _location(agent, repo_root, home_dir)
             data, _ = _read_config(path, home, key)
             info = _assess(data, key, template)
         except (OSError, ValueError) as exc:
@@ -202,7 +211,10 @@ def _update_section(section, template, uninstall, to_add):
                         added += 1
                     continue
                 for group in matches:
-                    kept = [h for h in group["hooks"] if _hook_script(h) != script or h.keys() - hook.keys()]
+                    # 允许旧版 Python 路径和不同引号，其他设置必须与模板完全一致。
+                    kept = [
+                        h for h in group["hooks"] if _hook_script(h) != script or h != dict(hook, command=h["command"])
+                    ]
                     count = len(group["hooks"]) - len(kept)
                     if not count:
                         continue
@@ -214,6 +226,22 @@ def _update_section(section, template, uninstall, to_add):
                     if not groups:
                         del section[event]
     return added, removed
+
+
+def _previous_section(path, home, key):
+    """最近的同名备份仅用于辨认安装前已有的空对象和空数组，不恢复命令。"""
+    prefix = f"{path.name}.bak."
+    candidates = (
+        p for p in path.parent.glob(prefix + "*") if re.fullmatch(r"\d{8}-\d{6}(?:\.\d+)?", p.name[len(prefix) :])
+    )
+    try:
+        latest = max(candidates, key=lambda p: p.lstat().st_mtime_ns, default=None)
+        if latest:
+            data, _ = _read_config(latest, home, key)
+            return data.get(key)
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _write_backup(config_path, content):
@@ -242,34 +270,40 @@ def _resolve_targets(target):
     raise ValueError(f"不支持的 Agent 目标：{target}（可选：codex, claude, agy, all）")
 
 
-def _locations(target, repo_root, home_dir):
+def _location(agent, repo_root, home_dir):
     if home_dir is not None and not str(home_dir).strip():
         raise ValueError("--home-dir 不能为空")
     root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parents[1]
-    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
-    for agent in _resolve_targets(target):
-        spec = AGENT_SPECS[agent]
-        yield (
-            agent,
-            home,
-            home / spec["rel_config"],
-            spec["root_key"],
-            _render_example(root / spec["example"], root)[spec["root_key"]],
-        )
+    try:
+        home = absolute_directory(home_dir if home_dir is not None else "~").resolve()
+    except RuntimeError as exc:
+        raise PermissionError("无法解析配置主目录") from exc
+    spec = AGENT_SPECS[agent]
+    key = spec["root_key"]
+    return home, home / spec["rel_config"], key, _render_example(root / spec["example"], root)[key]
 
 
 def _configure(target, repo_root, home_dir, dry_run, uninstall):
     plans = []
-    for agent, home, path, key, template in _locations(target, repo_root, home_dir):
+    for agent in _resolve_targets(target):
+        path = Path(AGENT_SPECS[agent]["rel_config"])
         try:
+            home, path, key, template = _location(agent, repo_root, home_dir)
             data, raw = _read_config(path, home, key)
             section = data.get(key, {})
+            events = set(section)
             assessment = _assess(data, key, template)
             added, removed = _update_section(section, template, uninstall, assessment["add"])
             if added:
                 data[key] = section
-            if removed and not section:
-                del data[key]
+            emptied = events - section.keys()
+            if removed and emptied:
+                previous = _previous_section(path, home, key)
+                for event in emptied:
+                    if previous is not None and previous.get(event) == []:
+                        section[event] = []
+                if not section and previous != {}:
+                    del data[key]
             changed = bool(added or removed)
             if changed:
                 parent = next(p for p in path.parents if p.exists())
@@ -277,7 +311,8 @@ def _configure(target, repo_root, home_dir, dry_run, uninstall):
                     raise PermissionError("配置目录不可写")
             content = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         except (OSError, ValueError) as exc:
-            raise type(exc)(f"[{agent}] 预检失败，配置尚未更改。{path} {exc}") from exc
+            error = OSError if isinstance(exc, OSError) else ValueError
+            raise error(f"[{agent}] 预检失败，配置尚未更改。{path} {exc}") from exc
         result: dict = dict(
             agent=agent, config=str(path), changed=changed, dry_run=dry_run, backup=None, added=added, removed=removed
         )

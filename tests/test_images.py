@@ -74,6 +74,79 @@ class ImageCacheTests(IsolatedCase):
         self.assertFalse(list(self.cache_dir.rglob("skim-*")))
         self.assertEqual(imgskim_common.read_stats()["changed_runs"], 0)
 
+    def test_source_change_during_publication_only_revokes_our_new_copy(self):
+        out = self.cwd / "out"
+        out.mkdir()
+        existing = out / "screen.webp"
+        existing.write_bytes(b"untouched")
+        publish = imgskim_core._publish_to_output_dir
+        replace = os.replace
+
+        def swap_source():
+            self.local_png.write_bytes(make_png(rows=[b"\xff\0\0" * 1600] * 180))
+
+        def change_during_publish(*args):
+            swap_source()
+            return publish(*args)
+
+        def change_during_replace(src, dst):
+            swap_source()
+            replace(src, dst)
+
+        with patch.object(imgskim_core, "_publish_to_output_dir", side_effect=change_during_publish):
+            result = imgskim_core.slim_image(str(self.local_png), output_dir=out)
+        self.assertEqual(result["reason"], "source_changed")
+        self.assertEqual(list(out.iterdir()), [existing])
+        self.assertEqual(existing.read_bytes(), b"untouched")
+        self.local_png.write_bytes(self.png_bytes)
+        with patch("os.replace", side_effect=change_during_replace):
+            result = imgskim_core.slim_image(str(self.local_png))
+        self.assertEqual(result["reason"], "source_changed")
+        self.assertFalse(list(self.cache_dir.rglob("skim-*")))
+
+    def test_writable_cache_is_rebuilt_without_chmod_on_its_alias(self):
+        cache = Path(self.cli()["path"])
+        cache.chmod(0o666)
+        alias = self.cwd / "alias.webp"
+        os.link(cache, alias)
+        result = self.cli()
+        self.assertTrue(result["changed"])
+        self.assertEqual(Path(result["path"]).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(alias.stat().st_mode & 0o777, 0o666)
+
+    def test_changed_source_does_not_retract_another_writers_output(self):
+        out = self.cwd / "out"
+        replacement = self.cwd / "replacement"
+        replacement.write_bytes(b"other writer")
+        publish = imgskim_core._publish_to_output_dir
+
+        def replace_after_publish(*args):
+            result = publish(*args)
+            replacement.replace(out / "screen.webp")
+            self.local_png.write_bytes(b"changed")
+            return result
+
+        with (
+            patch.object(imgskim_core, "_publish_to_output_dir", side_effect=replace_after_publish),
+            patch("os.link", side_effect=OSError),
+        ):
+            result = imgskim_core.slim_image(str(self.local_png), output_dir=out)
+        self.assertEqual(result["reason"], "source_changed")
+        self.assertEqual((out / "screen.webp").read_bytes(), b"other writer")
+
+    @unittest.skipUnless(imgskim_core.find_sips() and imgskim_core.find_ffmpeg(), "需要 sips 和 FFmpeg")
+    def test_jpeg_truncated_scan_with_eoi_is_rebuilt(self):
+        with patch.object(imgskim_core, "find_cwebp", return_value=None):
+            result = imgskim_core.slim_image(str(self.local_png))
+            self.assertEqual(result.get("encoder"), "sips")
+            cache = Path(result["path"])
+            good = cache.read_bytes()
+            damaged = good[: len(good) // 2] + b"\xff\xd9"
+            cache.write_bytes(damaged)
+            repair = imgskim_core.slim_image(str(self.local_png))
+            self.assertTrue(repair["changed"])
+            self.assertGreater(Path(repair["path"]).stat().st_size, len(damaged))
+
     def test_repair_requires_correct_format_size_and_actual_decoding(self):
         cache = Path(self.cli()["path"])
         good = cache.read_bytes()
@@ -157,6 +230,20 @@ def oriented_jpeg(orientation):
     return CORNERS[:2] + segment + padding + CORNERS[2:]
 
 
+def two_page_tiff():
+    """两页 128×64 灰度图，按黑、白顺序排列。"""
+    data = bytearray(b"II*\0\x08\0\0\0")
+    for color in (0, 255):
+        offset = len(data) + 2 + 9 * 12 + 4
+        fields = [(256, 128), (257, 64), (258, 8), (259, 1), (262, 1), (273, offset), (277, 1), (278, 64), (279, 8192)]
+        data += struct.pack("<H", len(fields))
+        for tag, value in fields:
+            data += struct.pack("<HHII", tag, 4 if tag in (273, 279) else 3, 1, value)
+        data += struct.pack("<I", offset + 8192 if color == 0 else 0)
+        data += bytes([color]) * 8192
+    return bytes(data)
+
+
 # 3×2 红、蓝两帧，各 200 毫秒。
 ANIMATIONS = {
     "gif": base64.b64decode(
@@ -214,7 +301,7 @@ class PreservationTests(IsolatedCase):
 
     def test_frames_and_incomplete_controls_survive_mixed_batch_and_hooks(self):
         os.environ["IMGSKIM_STATS"] = "1"
-        for suffix, raw in ANIMATIONS.items():
+        for suffix, raw in {**ANIMATIONS, "tiff": two_page_tiff()}.items():
             with self.subTest(suffix=suffix):
                 path = self.cwd / ("animated." + suffix)
                 path.write_bytes(raw)

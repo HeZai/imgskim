@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | #19 | [StatsTests](../tests/test_storage.py)、[原格式预览](../tests/test_contracts.py) | 默认和自定义目录、同名 JSON 与链接、暂停写入与重置、12 个进程、替换失败 |
 | #20 | [InstallerTests](../tests/test_setup.py) | 临时仓库、四个目标、安装和卸载、参数前后顺序、文件内容和模式快照 |
-| #21、#22 | [ImageCacheTests](../tests/test_images.py) | 同大小同时间换图、冷暖缓存、编码中换图、截断和错误格式或尺寸、只按授权响应恢复 |
+| #21、#22 | [ImageCacheTests](../tests/test_images.py) | 同大小同时间换图、冷暖缓存、编码和发布时换图、宽松权限、JPEG 截断后补结束标记、错误格式或尺寸、只按授权响应恢复 |
 | #23、#24 | [CleanupTests 和 CacheLocationTests](../tests/test_storage.py)、[批次保护](../tests/test_contracts.py) | 首项跳过、删除和扫描失败、续扫、硬链接、默认根回退、显式目录拒绝 |
 | #25、#26 | [SetupTests](../tests/test_setup.py) | 三端预检、第二次替换失败、备份可恢复、包装、超时、重复、敏感值、组与扩展字段保留 |
 | #27、#28 | [PreservationTests](../tests/test_images.py) | 方向与帧序、损坏控制信息、混合批次、原路径、原图块、转存原字节 |
@@ -21,17 +21,17 @@
 
 ### 独立解码核对
 
-用 Python 3.12.14 和 Pillow 13.0.0 在验证环境解码合成样本。Pillow 只用于下面的人工复核，运行库和常规测试无需它。四角按左上、右上、左下、右下取样，R/G/B/Y 表示红、绿、蓝、黄。无标记及方向 1 为 RGBY，方向 2–8 依次为 GRYB、YBGR、BYRG、RBGY、BRYG、YGBR、GYRB。方向 5–8 显示为 16×32，其余为 32×16。损坏方向样本触发解码警告，走原图。三种动画均为 3×2、两帧、先红后蓝。回放同时核对保留的输入和落盘原字节。
+用 Python 3.12.14 和 Pillow 13.0.0 在验证环境解码合成样本。Pillow 只用于下面的人工复核，运行库和常规测试无需它。四角按左上、右上、左下、右下取样，R/G/B/Y 表示红、绿、蓝、黄。无标记及方向 1 为 RGBY，方向 2–8 依次为 GRYB、YBGR、BYRG、RBGY、BRYG、YGBR、GYRB。方向 5–8 显示为 16×32，其余为 32×16。损坏方向样本触发解码警告，走原图。三种动画均为 3×2、两帧、先红后蓝。多页 TIFF 为 128×64，灰度分别为 0 和 255。回放同时核对保留的输入和落盘原字节。
 
 ```bash
 PYTHONPATH=tests python3 -B - <<'PY'
 from io import BytesIO
 from PIL import Image, ImageOps, ImageSequence
-from test_images import ANIMATIONS, oriented_jpeg
+from test_images import ANIMATIONS, oriented_jpeg, two_page_tiff
 for tag in (None, *range(1, 9), 0):
     picture = ImageOps.exif_transpose(Image.open(BytesIO(oriented_jpeg(tag))))
     print(tag, picture.size, [picture.getpixel((x, y)) for y in (2, picture.height-3) for x in (2, picture.width-3)])
-for ext, raw in ANIMATIONS.items():
+for ext, raw in {**ANIMATIONS, "tiff": two_page_tiff()}.items():
     print(ext, [f.convert("RGB").getpixel((0, 0)) for f in ImageSequence.Iterator(Image.open(BytesIO(raw)))])
 PY
 ```

@@ -13,10 +13,14 @@ class ReplayEstimateTests(unittest.TestCase):
         for language in ("README.md", "README.zh-CN.md"):
             text = (ROOT / language).read_text()
             with self.subTest(document=language):
+                sizes = []
                 for kib in (5177, 508):
                     binary = kib * 1024
                     encoded = 4 * ((binary + 2) // 3)
+                    sizes.append((binary, encoded))
                     row = f"| {kib:,} KiB | {binary:,} | {encoded:,} | {binary * occurrences / 1e6:,.1f} | {encoded * occurrences / 1e6:,.1f} |"
                     self.assertTrue(row in text, row)
-                self.assertIn(f"{1 - 508 / 5177:.1%}", text)
+                for original, compressed in zip(*sizes):
+                    self.assertIn(f"{original * 10 / 1e6:.1f} → {compressed * 10 / 1e6:.1f} MB", text)
+                self.assertIn(f"**{1 - 508 / 5177:.1%}**", text)
                 self.assertIn("10 + 245 = 255", text)

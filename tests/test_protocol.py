@@ -56,6 +56,26 @@ class ProtocolTests(IsolatedCase):
                 self.assertTrue(all(b["type"] == "text" for b in result))
         self.assertEqual(imgskim_common.read_stats()["changed_runs"], 0)
 
+    def test_offload_preserves_cache_control_even_if_cache_root_cannot_expand(self):
+        source = {"type": "base64", "media_type": "image/png", "data": b64(self.png_bytes)}
+        control = {"type": "ephemeral"}
+        block = {"type": "image", "source": source, "cache_control": control}
+        for root in (str(self.cache_dir), "~imgskim_missing_user_1358/secret"):
+            proc = invoke_script(
+                MCP,
+                payload={"tool_response": [block]},
+                IMGSKIM_CACHE_DIR=root,
+                IMGSKIM_MCP_MODE="offload",
+                IMGSKIM_STATS="1",
+            )
+            notice = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]
+            self.assertEqual(notice["type"], "text")
+            self.assertEqual(notice.get("cache_control"), control)
+            self.assertNotIn(source["data"], proc.stdout)
+            self.assertNotIn("secret", proc.stdout + proc.stderr)
+            if root.startswith("~"):
+                self.assertIn("失败", notice["text"])
+
     def test_debug_never_echoes_arbitrary_paths_uris_or_mime(self):
         sentinel = "NEVERPRINT_THIS_SECRET"
         os.environ["IMGSKIM_STATS"] = "1"

@@ -96,6 +96,70 @@ class SetupTests(IsolatedCase):
             self.assertFalse(imgskim_setup.uninstall_agent_hooks(agent)[0]["changed"])
             self.assertEqual(json.loads(cfg.read_text()), original)
 
+    def test_preserve_empty_sections_events_and_custom_script_options(self):
+        cfg = self.config("codex")
+        cfg.parent.mkdir()
+        template = json.loads((ROOT / "examples/codex-hooks.json").read_text().replace("/path/to/imgskim", str(ROOT)))
+        custom = template["hooks"]["PreToolUse"][0]
+        custom["hooks"][0].update(timeout=99, statusMessage="MY CUSTOM TEXT")
+        for original in ({"hooks": {}}, {"hooks": {"PreToolUse": []}}, {"hooks": {"PreToolUse": [custom]}}):
+            with self.subTest(original=original):
+                cfg.write_text(json.dumps(original))
+                self.assertTrue(imgskim_setup.init_agent_hooks("codex")[0]["changed"])
+                self.assertFalse(imgskim_setup.init_agent_hooks("codex")[0]["changed"])
+                self.assertTrue(imgskim_setup.uninstall_agent_hooks("codex")[0]["changed"])
+                self.assertEqual(json.loads(cfg.read_text()), original)
+
+    def test_non_roundtrippable_json_is_rejected_before_setup(self):
+        cfg = self.config("claude")
+        cfg.parent.mkdir()
+        for raw in ('{"hooks":{"SECRET":[]},"hooks":{}}', r'{"SECRET":"\ud800"}', '{"SECRET":NaN}'):
+            with self.subTest(raw=raw):
+                cfg.write_text(raw)
+                before = snapshot(Path.home())
+                for action in ("--init", "--uninstall", "--doctor"):
+                    proc = invoke_script(CLI, action, "all", "--json", check=False)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("SECRET", proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertEqual(snapshot(Path.home()), before)
+                    if action == "--doctor":
+                        self.assertEqual(json.loads(proc.stdout)["clients"]["claude"]["status"], "invalid")
+
+    def test_doctor_rejects_malformed_timeout_and_unrelated_path_suffix(self):
+        cfg = self.config("codex")
+        imgskim_setup.init_agent_hooks("codex")
+        data = json.loads(cfg.read_text())
+        hook = data["hooks"]["PreToolUse"][0]["hooks"][0]
+        hook["timeout"] = {"SECRET": 10}
+        cfg.write_text(json.dumps(data))
+        invalid = invoke_script(CLI, "--doctor", "codex", "--json", check=False)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertNotIn("SECRET", invalid.stdout + invalid.stderr)
+        self.assertEqual(json.loads(invalid.stdout)["clients"]["codex"]["status"], "invalid")
+        hook.update(timeout=20, command=hook["command"] + ".disabled")
+        cfg.write_text(json.dumps(data))
+        missing = invoke_script(CLI, "--doctor", "codex", "--json", check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(json.loads(missing.stdout)["clients"]["codex"]["status"], "missing_script")
+        preview = imgskim_setup.init_agent_hooks("codex", dry_run=True)[0]
+        self.assertEqual(preview["add"], ["shrink_view_image.py"])
+        self.assertEqual(json.loads(cfg.read_text()), data)
+
+    def test_invalid_home_gives_per_client_diagnostics_without_traceback(self):
+        home = "~imgskim_missing_user_1358/SECRET"
+        before = snapshot(Path.home())
+        for action in ("--doctor", "--init", "--uninstall"):
+            proc = invoke_script(CLI, action, "all", "--home-dir", home, "--json", check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("SECRET", proc.stdout + proc.stderr)
+            if action == "--doctor":
+                reports = json.loads(proc.stdout)["clients"]
+                self.assertEqual(set(reports), {"codex", "claude", "agy"})
+                self.assertEqual({info["status"] for info in reports.values()}, {"unreadable"})
+        self.assertEqual(snapshot(Path.home()), before)
+
     def test_failed_second_replace_reports_completed_target_and_backups(self):
         for agent in ("codex", "claude"):
             cfg = self.config(agent)

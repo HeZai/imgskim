@@ -9,7 +9,15 @@ import tempfile
 import time
 from pathlib import Path
 
-from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, has_byte_savings, image_limits, record_stats
+from imgskim_common import (
+    ENCODE_SECONDS,
+    ENCODERS,
+    EXT_BY_MIME,
+    debug_log,
+    has_byte_savings,
+    image_limits,
+    record_stats,
+)
 from imgskim_core import candidate_dimensions, detect_image_format, read_dims, slim_image, source_version
 from imgskim_metadata import preservation_reason
 
@@ -67,7 +75,7 @@ def _run_external_imgskim(path, options, *, cache_root, deadline, edge):
                     return None
                 # 外部程序可能把完整路径放在编码器名称中，统计仅使用固定名称。
                 encoder = result.get("encoder")
-                if encoder not in ("cwebp", "ffmpeg", "sips"):
+                if encoder not in ENCODERS:
                     encoder = "external"
                 return dict(result, orig_bytes=orig_bytes, new_bytes=new_bytes, encoder=encoder)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

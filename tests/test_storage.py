@@ -13,6 +13,28 @@ from test_contracts import CLI, CODEX, HAS_WEBP, MCP, READ, IsolatedCase, b64, i
 
 
 class StatsTests(IsolatedCase):
+    def test_unsafe_explicit_root_cannot_read_or_reset_existing_stats(self):
+        os.environ["IMGSKIM_STATS"] = "1"
+        imgskim_common.record_stats({"changed": False})
+        target = imgskim_common.stats_dir_path() / "stats.json"
+        original = target.read_bytes()
+        self.cache_dir.chmod(0o777)
+        for op in ("--stats", "--reset-stats"):
+            proc = invoke_script(CLI, op, "--json", check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(target.read_bytes(), original)
+
+    def test_duplicate_stats_keys_conflict(self):
+        os.environ["IMGSKIM_STATS"] = "1"
+        imgskim_common.record_stats({"changed": False})
+        target = imgskim_common.stats_dir_path() / "stats.json"
+        before = '{"total_runs":"PRIVATE",' + target.read_text()[1:]
+        target.write_text(before)
+        self.assertIn("error", imgskim_common.read_stats())
+        with self.assertRaises(PermissionError):
+            imgskim_common.reset_stats()
+        self.assertEqual(target.read_text(), before)
+
     def test_reset_absent_or_foreign_stats_does_not_create_a_lock(self):
         directory = imgskim_common.private_cache()
         self.assertFalse(imgskim_common.reset_stats())
@@ -140,6 +162,22 @@ class CleanupTests(IsolatedCase):
 
 
 class CacheLocationTests(IsolatedCase):
+    def test_dangling_default_root_is_unusable_for_readers_and_writers(self):
+        os.environ.pop("IMGSKIM_CACHE_DIR")
+        os.environ.update(XDG_CACHE_HOME=str(self.cache_dir), IMGSKIM_STATS="1")
+        self.cache_dir.symlink_to(self.root / "missing", target_is_directory=True)
+        expected = self.root / f"imgskim-{os.getuid()}"
+        self.assertEqual(imgskim_common.cache_status()["dir"], str(expected))
+        self.assertFalse(expected.exists())
+        cache = imgskim_common.private_cache()
+        self.assertEqual(cache, expected)
+        (cache / "skim-1234567890abcdef.webp").write_bytes(b"test")
+        imgskim_common.record_stats({"changed": False})
+        self.assertEqual(imgskim_common.read_stats()["total_runs"], 1)
+        self.assertEqual(imgskim_common.cache_status()["managed_files"], 1)
+        self.assertEqual(imgskim_common.clean_cache_explicit(all_files=True)["removed_files"], 1)
+        self.assertTrue(self.cache_dir.is_symlink())
+
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
     def test_unusable_default_uses_same_temporary_location_everywhere(self):
         os.environ.pop("IMGSKIM_CACHE_DIR")

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 
 from imgskim_common import (
@@ -20,6 +21,7 @@ from imgskim_common import (
     MIN_BYTES_RANGE,
     QUALITY_RANGE,
     BatchInputs,
+    absolute_directory,
     bypass,
     cache_status,
     cache_target,
@@ -328,7 +330,7 @@ def _select_encoder(ext, img_format):
 
 def _prepare_output_dir(output_dir):
     """校验并创建 --output-dir，拒绝软链接目录或非目录路径。"""
-    out_dir = Path(output_dir).expanduser().absolute()
+    out_dir = absolute_directory(output_dir)
     for part in (*reversed(out_dir.parents), out_dir):
         if part.is_symlink():
             raise PermissionError(f"输出路径不能经过软链接：{part}")
@@ -338,11 +340,26 @@ def _prepare_output_dir(output_dir):
     return out_dir
 
 
+def _retract_copy(dst_path, created):
+    """仅收回本次创建、且未被其他写入者替换或改写的副本。"""
+    try:
+        current = dst_path.lstat()
+        if (
+            os.path.samestat(current, created)
+            and current.st_size == created.st_size
+            and current.st_mtime_ns == created.st_mtime_ns
+        ):
+            dst_path.unlink()
+    except OSError:
+        pass
+
+
 def _atomic_publish_file(src_path, dst_path):
     """以无覆盖、不跟随软链接的原子方式发布文件；若目标已存在则抛出 FileExistsError。"""
+    created = src_path.stat()
     try:
         os.link(src_path, dst_path)
-        return
+        return created
     except FileExistsError:
         raise
     except OSError:
@@ -352,31 +369,27 @@ def _atomic_publish_file(src_path, dst_path):
         flags |= os.O_NOFOLLOW
     fd = os.open(dst_path, flags, 0o600)
     try:
-        with os.fdopen(fd, "wb") as out_f, open(src_path, "rb") as in_f:
-            shutil.copyfileobj(in_f, out_f)
+        with os.fdopen(fd, "wb") as out_f:
+            try:
+                with open(src_path, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f)
+                out_f.flush()
+            finally:
+                created = os.fstat(out_f.fileno())
+        return created
     except OSError:
-        try:
-            os.unlink(dst_path)
-        except OSError:
-            pass
+        _retract_copy(dst_path, created)
         raise
 
 
 def _publish_to_output_dir(src_path, out_dir, in_path, out_ext, digest):
     """将编码结果安全发布到 --output-dir，绝不覆盖原图或任何已有文件。"""
     stem = Path(in_path).stem
-    candidates = [out_dir / f"{stem}{out_ext}", out_dir / f"{stem}-{digest[:8]}{out_ext}"]
-    for candidate in candidates:
+    numbered = (f"-{digest[:8]}-{idx}" for idx in range(1, 1000))
+    for suffix in chain(("", f"-{digest[:8]}"), numbered):
+        candidate = out_dir / f"{stem}{suffix}{out_ext}"
         try:
-            _atomic_publish_file(src_path, candidate)
-            return candidate
-        except FileExistsError:
-            continue
-    for idx in range(1, 1000):
-        candidate = out_dir / f"{stem}-{digest[:8]}-{idx}{out_ext}"
-        try:
-            _atomic_publish_file(src_path, candidate)
-            return candidate
+            return candidate, _atomic_publish_file(src_path, candidate)
         except FileExistsError:
             continue
     raise FileExistsError(f"无法在输出目录中找到未占用的目标文件名：{out_dir}")
@@ -409,6 +422,8 @@ def _decodable(path, fmt, deadline):
                     ffmpeg,
                     "-nostdin",
                     "-xerror",
+                    "-err_detect",
+                    "explode",
                     "-protocol_whitelist",
                     "file",
                     "-f",
@@ -587,6 +602,7 @@ def slim_image(
     def cached_dimensions(path):
         return candidate_dimensions(path, output_format, size, edge, deadline)
 
+    published = None
     try:
         out_dir = _prepare_output_dir(output_dir) if output_dir is not None else None
         if out_dir is None:
@@ -637,6 +653,7 @@ def slim_image(
                     return unchanged("source_changed")
                 if out_path is not None:
                     try:
+                        published = target.stat()
                         os.replace(target, out_path)
                     except OSError:
                         if inline_temp_dir is None:
@@ -644,7 +661,7 @@ def slim_image(
                         # 发布时才发现缓存不可写，直接使用已编码的副本。
                         out_dir = inline_temp_dir
                 if out_dir is not None:
-                    out_path = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
+                    out_path, published = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
     except PermissionError:
         return unchanged("unsafe_output" if output_dir is not None else "unsafe_cache")
     except subprocess.TimeoutExpired:
@@ -653,6 +670,8 @@ def slim_image(
         return unchanged("encode_failed")
 
     if not source_unchanged():
+        if published is not None:
+            _retract_copy(out_path, published)
         return unchanged("source_changed")
     res = {
         "changed": True,

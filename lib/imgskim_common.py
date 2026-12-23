@@ -36,6 +36,7 @@ EXT_BY_MIME["image/jpg"] = ".jpg"
 
 DEFAULT_DETAIL_KEYWORDS = ("contact", "sheet", "grid", "sprite", "review", "delivery", "compare", "diff")
 ENCODE_SECONDS = 15
+ENCODERS = ("cwebp", "sips", "ffmpeg")
 
 # 数值型参数的安全范围约束
 MAX_EDGE_RANGE = (1, 65536)
@@ -201,14 +202,22 @@ def _user_tag():
     return re.sub(r"[^a-zA-Z0-9._-]", "_", user) or "user"
 
 
+def absolute_directory(value):
+    """将不存在的用户主目录也按路径错误处理，避免中断 Hook 的失败回退。"""
+    try:
+        return Path(value).expanduser().absolute()
+    except RuntimeError as exc:
+        raise PermissionError("无法展开目录中的用户主目录") from exc
+
+
 def _default_cache_root():
     """优先使用用户私有缓存根目录，避免共享临时目录冲突。"""
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
-        return Path(xdg).expanduser().absolute()
+        return absolute_directory(xdg)
     home_env = os.environ.get("HOME") or os.environ.get("USERPROFILE")
     if home_env:
-        home = Path(home_env).expanduser().absolute()
+        home = absolute_directory(home_env)
         if home.is_dir():
             if sys.platform == "darwin":
                 return home / "Library" / "Caches"
@@ -233,6 +242,8 @@ def _check_cache_root(root):
         try:
             st = ancestor.stat()
         except FileNotFoundError:
+            if ancestor.is_symlink():
+                raise PermissionError("缓存根目录包含失效的软链接") from None
             continue
         if not stat.S_ISDIR(st.st_mode) or not os.access(ancestor, os.W_OK | os.X_OK):
             raise PermissionError("缓存根目录不可写")
@@ -244,24 +255,21 @@ def _check_cache_root(root):
 
 def _cache_path(cache_dir=None, *, create=False):
     configured = cache_dir if cache_dir is not None else os.environ.get("IMGSKIM_CACHE_DIR")
-    root = Path(configured).expanduser().absolute() if configured else _default_cache_root()
     name = f"imgskim-{_user_tag()}"
     try:
+        root = absolute_directory(configured) if configured else _default_cache_root()
         _check_cache_root(root)
         if create:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError:
         if configured:
-            if create:
-                raise
-            return root / name
+            raise
         root = _temporary_root()
-        if create:
-            _check_cache_root(root)
+        _check_cache_root(root)
     target = root / name
     if create:
         # 已有受管目录不安全时停止，绝不借回退绕过归属检查。
-        target.mkdir(mode=0o700, exist_ok=True)
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
         _check_private_dir(target, "缓存")
     return target
 
@@ -377,13 +385,15 @@ def cache_target(cache, digest, extension, source, protected_paths, cached_dimen
             return target, 0, None
         if not stat.S_ISREG(current.st_mode):
             raise PermissionError("缓存目标必须是普通文件")
-        if has_byte_savings(source.st_size, current.st_size):
+        owned = not _is_posix() or current.st_uid == os.getuid()
+        private = not _is_posix() or stat.S_IMODE(current.st_mode) == 0o600
+        if owned and private and has_byte_savings(source.st_size, current.st_size):
             dims = cached_dimensions(target)
             if dims:
                 return target, current.st_size, dims
         # 不合格的缓存也可能是本批输入。无法排除冲突时换用稳定的备用文件名。
         protected = _protected_ids(source, protected_paths)
-        if protected is not None and (current.st_dev, current.st_ino) not in protected:
+        if owned and protected is not None and (current.st_dev, current.st_ino) not in protected:
             return target, 0, None
         digest = hashlib.sha256(digest.encode("ascii")).hexdigest()[:16]
 
@@ -453,9 +463,8 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
 
 def cache_status(cache=None):
     """统计私有缓存目录中的受管文件数量、体积与过期情况，不修改任何文件。"""
-    target = Path(cache) if cache is not None else cache_dir_path()
-    info = {
-        "dir": str(target),
+    info: dict = {
+        "dir": None,
         "exists": False,
         "auto_cleanup": is_truthy_env("IMGSKIM_CACHE_CLEANUP"),
         "managed_files": 0,
@@ -471,7 +480,10 @@ def cache_status(cache=None):
         info.update(ttl_hours=None, ttl_error=str(exc), auto_cleanup=False)
         cutoff = None
     try:
-        _check_cache_root(target.parent)
+        target = Path(cache) if cache is not None else cache_dir_path()
+        info["dir"] = str(target)
+        if cache is not None:
+            _check_cache_root(target.parent)
         _check_private_dir(target, "缓存")
         info["exists"] = True
         with os.scandir(target) as entries:
@@ -493,15 +505,14 @@ def cache_status(cache=None):
     except FileNotFoundError:
         pass
     except OSError:
-        info.update(exists=True, unsafe=True)
+        info.update(exists=True if info["dir"] else None, unsafe=True)
     return info
 
 
 def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run=False):
     """显式安全清理私有缓存中的受管文件，绝不触碰原图、无关文件、软链接或子目录。"""
-    target = Path(cache) if cache is not None else cache_dir_path()
     result: dict = {
-        "dir": str(target),
+        "dir": None,
         "removed_files": 0,
         "freed_bytes": 0,
         "remaining_files": 0,
@@ -515,7 +526,10 @@ def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run
     remaining = 0
     complete = True
     try:
-        _check_cache_root(target.parent)
+        target = Path(cache) if cache is not None else cache_dir_path()
+        result["dir"] = str(target)
+        if cache is not None:
+            _check_cache_root(target.parent)
         _check_private_dir(target, "缓存")
         with os.scandir(target) as entries:
             for entry in entries:
@@ -581,7 +595,7 @@ def stats_dir_path():
     """返回本地聚合统计目录路径（独立于单次转码临时目录）。"""
     configured = os.environ.get("IMGSKIM_STATS_DIR")
     if configured:
-        return Path(configured).expanduser().absolute()
+        return absolute_directory(configured)
     return cache_dir_path()
 
 
@@ -590,10 +604,18 @@ def private_stats_dir():
     configured = os.environ.get("IMGSKIM_STATS_DIR")
     if not configured:
         return private_cache()
-    target = Path(configured).expanduser().absolute()
+    target = absolute_directory(configured)
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_private_dir(target, "统计")
     return target
+
+
+def unique_json_object(pairs):
+    """拒绝有重复键的 JSON，避免写回配置或统计时静默丢失数据。"""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON 对象包含重复键")
+    return result
 
 
 def _load_stats(target):
@@ -604,14 +626,14 @@ def _load_stats(target):
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (_is_posix() and st.st_uid != os.getuid()):
         raise PermissionError(conflict)
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
     except (ValueError, RecursionError) as exc:
         raise PermissionError(conflict) from exc
     counters = {"total_runs", "changed_runs", "orig_bytes", "new_bytes", "saved_bytes"}
     if not isinstance(data, dict) or data.keys() != counters | {"by_encoder"}:
         raise PermissionError(conflict)
     encoders = data["by_encoder"]
-    if not isinstance(encoders, dict) or not encoders.keys() <= {"cwebp", "sips", "ffmpeg", "external"}:
+    if not isinstance(encoders, dict) or not encoders.keys() <= {*ENCODERS, "external"}:
         raise PermissionError(conflict)
     if any(type(n) is not int or n < 0 for n in [*(data[k] for k in counters), *encoders.values()]):
         raise PermissionError(conflict)
@@ -625,8 +647,8 @@ def _load_stats(target):
 
 def read_stats(cache=None):
     """读取聚合快照，目录不存在时不创建文件。"""
-    target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
+        target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
         return dict(_load_stats(target), enabled=stats_enabled())
     except FileNotFoundError:
         return _empty_stats()
@@ -650,7 +672,7 @@ def _update_stats_unlocked(target_dir, result):
         data["saved_bytes"] += max(0, orig_b - new_b)
         enc = result.get("encoder")
         if isinstance(enc, str) and enc:
-            if enc not in ("cwebp", "sips", "ffmpeg"):
+            if enc not in ENCODERS:
                 enc = "external"
             data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
     payload = {k: v for k, v in data.items() if k != "enabled"}

@@ -57,7 +57,7 @@ def _is_image_block(block):
 
 def _notice(block, message):
     # 保留协议附属字段，避免将原图片、未知 MIME 或异常对象带入文本。
-    meta = {key: block[key] for key in ("annotations", "_meta") if key in block}
+    meta = {key: block[key] for key in ("annotations", "_meta", "cache_control") if key in block}
     return {"type": "text", "text": f"[imgskim：{message}]", **meta}
 
 

@@ -87,9 +87,9 @@ imgskim --init all
 imgskim --uninstall all --dry-run
 ```
 
-CLI option `--home-dir DIR` sets the configuration home for initialization, removal and per-client checks. Omit it for your home directory. An explicit empty value fails. All selected targets undergo structural, path and conflict checks before changes. Existing empty groups, wrappers and commands from other checkouts are preserved. Preview lists additions, retained scripts or removal counts. Check wrapper and short timeout warnings manually. No configured commands run and no timeout is adjusted. Examples allow 20 seconds for image processing and 5 for lightweight guards.
+CLI option `--home-dir DIR` sets the configuration home for initialization, removal and per-client checks. Omit it for your home directory. An explicit empty value fails. All selected targets undergo structural, path and conflict checks before changes. Duplicate keys or invalid JSON values stop the operation. Existing empty groups, wrappers, commands from other checkouts, custom timeouts and custom status messages are preserved. Preview lists additions, retained scripts or removal counts. Check wrapper and short timeout warnings manually. No configured commands run and no timeout is adjusted. Examples allow 20 seconds for image processing and 5 for lightweight guards.
 
-Each file is replaced atomically after a private sibling backup (`.bak.*`, 0600) of any previous version. A write failure reports the affected client, completed clients and backups. Earlier changes remain in place. To restore them, review and copy each backup over its corresponding config. Use `--uninstall` to remove managed entries from newly created files that had no previous version.
+Each file is replaced atomically after a private sibling backup (`.bak.*`, 0600) of any previous version. Removal checks the latest backup for pre-existing empty objects and event lists without restoring commands. A write failure reports the affected client, completed clients and backups. Earlier changes remain in place. To restore them, review and copy each backup over its corresponding config. Use `--uninstall` to remove managed entries from newly created files that had no previous version.
 
 Or manually merge the snippets in [`examples/`](./examples/) (replace `/path/to/imgskim` with your clone path):
 
@@ -154,7 +154,7 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 
 ### Orientation and animation
 
-JPEGs with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged JPEGs remain eligible. GIF, PNG and WebP transcoding is limited to confirmed static images. Multi-frame GIFs, APNGs, animated WebPs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
+JPEGs with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged JPEGs remain eligible. GIF, PNG, WebP and TIFF transcoding is limited to confirmed static, single-page images. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
 
 ## Configuration & Bypass
 

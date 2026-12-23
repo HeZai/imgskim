@@ -113,9 +113,24 @@ def _webp(stream):
     return None if seen and stream.tell() == end else "invalid_animation"
 
 
+def _tiff(stream):
+    """经典 TIFF 的首个图像目录末尾非零偏移指向下一页。"""
+    header = _read(stream, 8)
+    order = "little" if header[:2] == b"II" else "big"
+    start = int.from_bytes(header[4:], order)
+    if start < 8:
+        return "invalid_animation"
+    stream.seek(start)
+    count = int.from_bytes(_read(stream, 2), order)
+    stream.seek(12 * count, 1)
+    if int.from_bytes(_read(stream, 4), order):
+        return "animated"
+    return None
+
+
 def preservation_reason(path, fmt):
     """损坏的控制信息无法确认显示效果，保留原始输入。"""
-    inspect = {"gif": _gif, "png": _png, "webp": _webp}.get(fmt)
+    inspect = {"gif": _gif, "png": _png, "webp": _webp, "tiff": _tiff}.get(fmt)
     if inspect:
         try:
             with open(path, "rb") as stream:
