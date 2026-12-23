@@ -1,12 +1,74 @@
-# imgskim
+<h1 align="center">
+  <img src="./docs/assets/imgskim.png" width="544" alt="imgskim 为编程助手提供更小的图片。Retina PNG 样本从 5,177 KiB 降至 508 KiB。">
+</h1>
 
-[English](./README.md) | 简体中文
+[English](./README.md) · 简体中文 | [快速开始](#快速开始) · [安装 Hook](#安装-hook) · [压缩实测](#本地实测压缩数据) · [CLI](#cli-常用用法)
 
-**为代理提供更小的图片副本，保留原图。**
+**imgskim** 在本地为 **Codex** 和 **Claude Code** 生成轻量图片副本，保留原图。它还可以压缩 Claude Code 收到的 MCP 截图，为 **Antigravity** 设置默认读图分辨率。
 
-客户端如果在后续请求中重放内联图片，同一张图可能重复占用请求空间。本地命中仅省去重新编码。会话是否持久化、每次请求携带哪些图片、服务端提示缓存是否命中，以及实际流量和费用，都需要各自的证据。
+## 快速开始
 
-`imgskim` 是一套零第三方依赖（Python 3.9+ 标准库）的 CLI 与 Hooks 工具集，面向 **Codex**、**Claude Code** 和 **Antigravity (AGY)**：自动为 Agent 提供轻量 WebP 临时副本（**原图零改动**）、拦截未落盘的内联 `fullPage` 整页截图，并为读图设置合理的默认分辨率。
+用上面的封面试一次压缩，无需安装 Hook。准备好 Python 3.9+ 和图片编码器即可，无需安装第三方 Python 包。推荐使用 `cwebp` 生成 WebP，macOS 可运行 `brew install webp`，Debian 或 Ubuntu 可运行 `sudo apt install webp`。
+
+```bash
+git clone https://github.com/HeZai/imgskim.git
+cd imgskim
+./bin/imgskim docs/assets/imgskim.png --json
+```
+
+Windows 用户将最后一条命令换成 `py -3 bin/imgskim docs/assets/imgskim.png --json`。
+
+对比输出中的 `orig_bytes` 和 `new_bytes`。在 macOS 上用 `cwebp 1.6.0` 实测，封面从 **608.1 KiB 降至 32.9 KiB**，尺寸保持 1280×640。`changed` 为 `true` 时，`path` 指向缓存副本。封面上标注的 [Retina 压测数据](#本地实测压缩数据) 来自另一张图片。
+
+## 安装 Hook
+
+在 macOS 或 Linux 上进入仓库，先预览单个客户端的配置变更，再安装 CLI 和对应的 Hook。按需将 `codex` 换成 `claude`、`agy` 或 `all`。
+
+```bash
+./scripts/install.sh --init codex --dry-run
+./scripts/install.sh --init codex
+```
+
+- **只安装 CLI** 可运行 `./scripts/install.sh`。如果找不到命令，将 `~/.local/bin` 加入 `PATH`。
+- **添加其他客户端** 可先运行 `imgskim --init claude --dry-run` 预览，确认后去掉 `--dry-run` 执行。
+- **移除 Hook** 可先运行 `imgskim --uninstall codex --dry-run` 预览，去掉 `--dry-run` 后只移除 Codex 的受管 Hook，保留 CLI。
+
+`install.sh` 会检测 Python 3.9+ 与 `PATH`，不覆盖已有文件/链接，并支持 `--dry-run`、`--uninstall` 与可选 `--init codex|claude|agy|all`。
+
+安装脚本的 `--uninstall --init all` 会同时移除本仓库的 CLI 链接与受管 Hook。两种方向都可在 `--init 目标` 前后加 `--dry-run`，仅展示计划，不建目录、改权限、改链接、配置或备份。目标缺失、为空、未知或被选项占用时先报错。
+
+CLI 的 `--home-dir DIR` 指定客户端配置主目录，适用于初始化、卸载和按端自检。省略时用当前用户主目录，显式空值会被拒绝。所有目标先检查配置结构、路径及可判定的写入冲突。配置有重复键或无效的 JSON 值时停止。保留已有空组、包装命令、其他仓库的命令和自定义的超时或提示文字。初始化预览列出拟新增、更新和保留的脚本，卸载预览给出拟移除数量。相同脚本的包装命令和过短的 timeout 请手动核对，工具不会执行配置命令或自动调整超时。图像转码示例给 20 秒，轻量保护给 5 秒。
+
+每份配置独立原子替换，旧配置先备份到同目录的 `.bak.*`（0600）。卸载时参考最近一次备份辨认原有空对象和空事件列表，不从备份恢复命令。中途写入失败时命令列出失败目标、已写入目标及备份，不跨端回滚。确认后可将各备份复制回对应配置。新建的配置没有旧文件备份，可用 `--uninstall` 移除受管规则。
+
+**Windows** 可跳过 Bash 安装脚本。将 Python 3.9+ 加入 `PATH` 后，在仓库根目录运行以下命令。
+
+```powershell
+py -3 bin/imgskim --init all --dry-run
+py -3 bin/imgskim --init all
+py -3 bin/imgskim --uninstall all --dry-run
+```
+
+没有 `py` 启动器时，将 `py -3` 换成 `python`。Windows 下生成的 Hook 也按此顺序选择解释器，并为 Codex 设置 `commandWindows`。按端自检用 `legacy` 标记旧安装器生成的 Windows 命令。`--init all --dry-run --json` 在 `update` 中列出将更新的脚本。去掉 `--dry-run` 后只更新受管命令，保留自定义超时、包装命令和参数。
+
+Windows 仓库路径含 `$` 或反引号时，安装程序通过 [Claude Code 的 `args` 字段](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form) 直接传递脚本路径，避免被 Shell 展开。这种情况需要 Claude Code 2.1.139 或更高版本。
+
+手动配置时，将 [`examples/`](./examples/) 中的片段合并到本机配置，把 `/path/to/imgskim` 替换为实际路径。Windows 路径使用正斜杠（如 `C:/My Tools/imgskim`），按本机环境调整 Python 命令。
+
+- **Codex**：`~/.codex/hooks.json` ← [`examples/codex-hooks.json`](./examples/codex-hooks.json)
+- **Claude Code**：`~/.claude/settings.json` ← [`examples/claude-settings-hooks.json`](./examples/claude-settings-hooks.json)
+- **Antigravity**：`~/.gemini/config/hooks.json` ← [`examples/agy-hooks.json`](./examples/agy-hooks.json)
+- **Chrome DevTools MCP**（推荐搭配使用）：[`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)
+
+### 环境自检
+
+```bash
+imgskim --doctor
+imgskim --doctor all --json
+imgskim --doctor codex --home-dir ./sandbox
+```
+
+基础自检看本地脚本、编码器和缓存，不要求安装客户端。指定 `codex`、`claude`、`agy` 或 `all` 会另查配置。未配置、缺项、不可读、结构错误、脚本失效和重复规则返回非零状态。`wrapped` 表示可能经过自定义包装。宿主信任和实际执行显示 `unknown`，不会自动授信。按输出提示在客户端核对 Hook 与实际图片。
 
 ## 本地实测压缩数据
 
@@ -22,6 +84,8 @@
 | Claude MCP `computer-use` (Base64) | PostToolUse (`--no-resize`) | `1376×768 → 1376×768` | `2,791 KiB → 309 KiB` | **-88.9%（坐标零偏移）** |
 
 ### 多轮示例（估算）
+
+如果客户端在后续请求中再次携带历史图片，同一张图就会重复占用请求空间。本地缓存命中仅省去重新编码。会话存储、请求内容、服务端提示缓存命中、实际流量和费用都需要分别测量。
 
 假设每轮发一次请求，前 10 轮各引入一张图片，当轮及以后每次都携带已有的全部图片，直至第 30 轮。首次加重放共 **10 + 245 = 255** 次。按上表 Retina 样本的取整读数，1 KiB = 1024 字节，1 MB = 10⁶ 字节。每张图单独编码为 `4 × ceil(字节数 / 3)` 个 Base64 字符（ASCII）。
 
@@ -54,71 +118,6 @@
 | `ffmpeg`（Linux/macOS 回退） | `.webp` | PNG、JPEG、WebP、GIF、BMP、TIFF | 先校验图片头魔数，再以 `-nostdin -protocol_whitelist file` 和显式图片解复用器调用，仅允许本地图片输入。 |
 
 > **Linux 说明**　Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP，具备 WebP 编码能力的 `ffmpeg` 可补充处理 GIF/BMP/TIFF。HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
-
-## 快速开始
-
-1. **安装 `cwebp`（推荐，启用 WebP）：**
-
-```bash
-# macOS
-brew install webp
-
-# Debian / Ubuntu
-sudo apt install webp
-```
-
-2. **克隆仓库并链接 CLI：**
-
-```bash
-git clone https://github.com/HeZai/imgskim.git ~/app/imgskim
-~/app/imgskim/scripts/install.sh
-```
-
-`install.sh` 会检测 Python 3.9+ 与 `PATH`，不覆盖已有文件/链接，并支持 `--dry-run`、`--uninstall` 与可选 `--init codex|claude|agy|all`。
-
-安装脚本的 `--uninstall --init all` 会同时移除本仓库的 CLI 链接与受管 Hook。两种方向都可在 `--init 目标` 前后加 `--dry-run`，仅展示计划，不建目录、改权限、改链接、配置或备份。目标缺失、为空、未知或被选项占用时先报错。
-
-3. **启用 Hooks** — 可使用内置命令预览并幂等合并：
-
-```bash
-imgskim --init all --dry-run
-imgskim --init all
-# 如需仅卸载 imgskim 管理的 Hook：
-imgskim --uninstall all --dry-run
-```
-
-CLI 的 `--home-dir DIR` 指定客户端配置主目录，适用于初始化、卸载和按端自检。省略时用当前用户主目录，显式空值会被拒绝。所有目标先检查配置结构、路径及可判定的写入冲突。配置有重复键或无效的 JSON 值时停止。保留已有空组、包装命令、其他仓库的命令和自定义的超时或提示文字。初始化预览列出拟新增、更新和保留的脚本，卸载预览给出拟移除数量。相同脚本的包装命令和过短的 timeout 请手动核对，工具不会执行配置命令或自动调整超时。图像转码示例给 20 秒，轻量保护给 5 秒。
-
-每份配置独立原子替换，旧配置先备份到同目录的 `.bak.*`（0600）。卸载时参考最近一次备份辨认原有空对象和空事件列表，不从备份恢复命令。中途写入失败时命令列出失败目标、已写入目标及备份，不跨端回滚。确认后可将各备份复制回对应配置。新建的配置没有旧文件备份，可用 `--uninstall` 移除受管规则。
-
-**Windows** 可跳过 Bash 安装脚本。将 Python 3.9+ 加入 `PATH` 后，在仓库根目录运行以下命令。
-
-```powershell
-py -3 bin/imgskim --init all --dry-run
-py -3 bin/imgskim --init all
-py -3 bin/imgskim --uninstall all --dry-run
-```
-
-没有 `py` 启动器时，将 `py -3` 换成 `python`。Windows 下生成的 Hook 也按此顺序选择解释器，并为 Codex 设置 `commandWindows`。按端自检用 `legacy` 标记旧安装器生成的 Windows 命令。`--init all --dry-run --json` 在 `update` 中列出将更新的脚本。去掉 `--dry-run` 后只更新受管命令，保留自定义超时、包装命令和参数。
-
-Windows 仓库路径含 `$` 或反引号时，安装程序通过 [Claude Code 的 `args` 字段](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form) 直接传递脚本路径，避免被 Shell 展开。这种情况需要 Claude Code 2.1.139 或更高版本。
-
-手动配置时，将 [`examples/`](./examples/) 中的片段合并到本机配置，把 `/path/to/imgskim` 替换为实际路径。Windows 路径使用正斜杠（如 `C:/My Tools/imgskim`），按本机环境调整 Python 命令。
-
-- **Codex**：`~/.codex/hooks.json` ← [`examples/codex-hooks.json`](./examples/codex-hooks.json)
-- **Claude Code**：`~/.claude/settings.json` ← [`examples/claude-settings-hooks.json`](./examples/claude-settings-hooks.json)
-- **Antigravity**：`~/.gemini/config/hooks.json` ← [`examples/agy-hooks.json`](./examples/agy-hooks.json)
-- **Chrome DevTools MCP**（推荐搭配使用）：[`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)
-
-4. **环境自检：**
-
-```bash
-imgskim --doctor
-imgskim --doctor all --json
-imgskim --doctor codex --home-dir ./sandbox
-```
-
-基础自检看本地脚本、编码器和缓存，不要求安装客户端。指定 `codex`、`claude`、`agy` 或 `all` 会另查配置。未配置、缺项、不可读、结构错误、脚本失效和重复规则返回非零状态。`wrapped` 表示可能经过自定义包装。宿主信任和实际执行显示 `unknown`，不会自动授信。按输出提示在客户端核对 Hook 与实际图片。
 
 ## CLI 常用用法
 
