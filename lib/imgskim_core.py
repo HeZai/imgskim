@@ -37,7 +37,7 @@ from imgskim_common import (
 )
 from imgskim_metadata import preservation_reason
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
