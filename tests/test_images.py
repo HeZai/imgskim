@@ -268,8 +268,153 @@ ANIMATIONS = {
     ),
 }
 
+# 32×16，与 CORNERS 同尺寸。每帧 200 毫秒，依次为红、绿、蓝、黄、青、品红。
+SIX_FRAME_GIF = base64.b64decode(
+    "R0lGODlhIAAQAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAFAAAACwAAAAAIAAQAAAIJwABCBxIsKDBgwgTKlzIsKHD"
+    "hxAjSpxIsaLFixgzatzIsaPHjxADAgAh+QQBFAABACwAAAAAIAAQAIEA/wAAAAAAAAAAAAAIJwABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLF"
+    "ixgzatzIsaPHjxADAgAh+QQBFAABACwAAAAAIAAQAIEAAP8AAAAAAAAAAAAIJwABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPH"
+    "jxADAgAh+QQBFAABACwAAAAAIAAQAIH//wAAAAAAAAAAAAAIJwABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjxADAgAh+QQB"
+    "FAABACwAAAAAIAAQAIEA//8AAAAAAAAAAAAIJwABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjxADAgAh+QQBFAABACwAAAAA"
+    "IAAQAIH/AP8AAAAAAAAAAAAIJwABCBxIsKDBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjxADAgA7"
+)
+
 
 class PreservationTests(IsolatedCase):
+    def test_protected_images_never_reach_external_encoder(self):
+        # 这份固定样本的每帧都有一个图形控制扩展。
+        self.assertEqual(SIX_FRAME_GIF.count(b"\x21\xf9\x04"), 6)
+        # 模拟只输出静态图且忽略 EXIF 的旧版程序。副本的尺寸与节省比例均合格。
+        copy = self.root / "still.png"
+        copy.write_bytes(make_png(32, 16, compression=9))
+        self.assertLess(copy.stat().st_size, len(SIX_FRAME_GIF) * 0.95)
+        marker = self.root / "called"
+        external = self.root / "external"
+        result = {"changed": True, "path": str(copy), "mime": "image/png"}
+        external.write_text(
+            f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\nprint({json.dumps(result)!r})\n"
+        )
+        external.chmod(0o700)
+        os.environ.update(IMGSKIM_BIN=str(external), IMGSKIM_STATS="1")
+        self.assert_preserved_by_hooks(SIX_FRAME_GIF, "gif", "image/gif")
+        self.assert_preserved_by_hooks(oriented_jpeg(6), "jpg", "image/jpeg")
+        for orientation in (0, *range(2, 9)):
+            with self.subTest(orientation=orientation):
+                self.assertIsNone(imgskim_hook.shrink_bytes(oriented_jpeg(orientation), "image/jpeg", no_resize=True))
+        for ext, raw in ANIMATIONS.items():
+            for data in (raw, raw[:38]):
+                with self.subTest(ext=ext, size=len(data)):
+                    self.assertIsNone(imgskim_hook.shrink_bytes(data, "image/" + ext, no_resize=True))
+        self.assertFalse(marker.exists())
+        self.assertEqual(imgskim_common.read_stats()["saved_bytes"], 0)
+        # 反向验证外部程序确实可执行，普通静态图能到达它。
+        imgskim_hook.shrink_bytes(oriented_jpeg(1), "image/jpeg")
+        self.assertTrue(marker.exists())
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp 生成旧副本")
+    def test_cached_copy_without_orientation_cannot_replace_rotated_jpeg(self):
+        path = self.cwd / "portrait.jpg"
+        raw = oriented_jpeg(6)
+        path.write_bytes(raw)
+        # 只在预置旧缓存时跳过方向判断，沿用真实缓存键和编码参数。
+        with patch.object(imgskim_core, "preservation_reason", return_value=None):
+            legacy = imgskim_core.slim_image(str(path), no_resize=True)
+        self.assertTrue(legacy["changed"])
+        self.assertEqual(legacy["new_dims"], (32, 16))
+        result = json.loads(invoke_script(CLI, path, "--no-resize", "--json").stdout)
+        self.assertEqual((result["path"], result["reason"]), (str(path), "exif_orientation"))
+        self.assertEqual(path.read_bytes(), raw)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_mcp_mixed_response_keeps_protected_blocks_during_fallback(self):
+        gif = {"type": "image", "data": b64(SIX_FRAME_GIF), "mimeType": "image/gif", "_meta": {"index": 0}}
+        source = {"type": "base64", "media_type": "image/jpeg", "data": b64(oriented_jpeg(6))}
+        jpeg = {"type": "image", "source": source, "annotations": {"priority": 0.5}}
+        static = {"type": "image", "data": b64(self.png_bytes), "mimeType": "image/png"}
+        payload = {"tool_name": "mcp__computer__screenshot", "tool_response": [gif, static, jpeg]}
+        blocked = self.root / "blocked"
+        blocked.write_bytes(b"occupied")
+        os.environ.update(IMGSKIM_MCP_MIN_B64="0", IMGSKIM_STATS="1", IMGSKIM_STATS_DIR=str(self.root / "stats"))
+        for env in ({"IMGSKIM_BIN": str(CLI)}, {"IMGSKIM_CACHE_DIR": str(blocked)}):
+            with self.subTest(env=env):
+                imgskim_common.reset_stats()
+                proc = invoke_script(MCP, payload=payload, **env)
+                self.assertTrue(proc.stdout, "混合响应中的静态 PNG 应能独立转码")
+                first, middle, last = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+                self.assertEqual((first, last), (gif, jpeg))
+                self.assertEqual(middle["mimeType"], "image/webp")
+                data = base64.b64decode(middle["data"])
+                copy = self.cwd / "computer.webp"
+                copy.write_bytes(data)
+                self.assertEqual(imgskim_core.read_dims_fast(copy), (1600, 180))
+                stats = imgskim_common.read_stats()
+                self.assertEqual((stats["changed_runs"], stats["saved_bytes"]), (1, len(self.png_bytes) - len(data)))
+                self.assertFalse(list(self.root.glob("imgskim-*")))
+        self.assertEqual(blocked.read_bytes(), b"occupied")
+
+    def test_external_offload_preserves_frames_or_returns_only_a_notice(self):
+        meta = {"annotations": {"priority": 0.5}, "_meta": {"index": 1}}
+        source = {"type": "base64", "media_type": "image/gif", "data": b64(SIX_FRAME_GIF)}
+        payload = {"tool_response": [{"type": "image", "source": source, **meta}]}
+        os.environ.update(IMGSKIM_MCP_MODE="offload", IMGSKIM_MCP_MIN_B64="0", IMGSKIM_BIN=str(CLI))
+        proc = invoke_script(MCP, payload=payload)
+        notice = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]
+        saved = Path(notice["text"].split("至 ")[1][:-1])
+        self.assertEqual(saved.read_bytes(), SIX_FRAME_GIF)
+        self.assertEqual(notice, {"type": "text", "text": notice["text"], **meta})
+        failed = invoke_script(MCP, payload=payload, IMGSKIM_CACHE_DIR=str(self.local_png))
+        error = json.loads(failed.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]
+        self.assertEqual(error, {"type": "text", "text": error["text"], **meta})
+        self.assertIn("失败", error["text"])
+        self.assertNotIn(source["data"], failed.stdout)
+        self.assertNotIn(str(self.root), failed.stdout)
+        self.assertEqual(self.local_png.read_bytes(), self.png_bytes)
+
+    def test_external_timeout_does_not_count_savings(self):
+        os.environ.update(IMGSKIM_BIN="external", IMGSKIM_STATS="1")
+        with patch("subprocess.check_output", side_effect=subprocess.TimeoutExpired("external", 1)) as encoder:
+            self.assertIsNone(imgskim_hook.shrink_bytes(self.png_bytes, "image/png"))
+        encoder.assert_called_once()
+        self.assertFalse(Path(encoder.call_args.args[0][1]).exists())
+        stats = imgskim_common.read_stats()
+        self.assertEqual((stats["total_runs"], stats["changed_runs"], stats["saved_bytes"]), (1, 0, 0))
+
+    @unittest.skipUnless(HAS_WEBP or imgskim_core.find_sips() or imgskim_core.find_ffmpeg(), "需要解码器验证外部 PNG")
+    def test_external_read_uses_authorized_bytes_and_exact_savings(self):
+        def sized_png(size):
+            # 使用合法文本块精确调整大小，避免解码器将 IEND 后的填充误判为另一张图。
+            png = make_png(64, 32, compression=9)
+            note = b"key\0" + b"x" * (size - len(png) - 16)
+            return png[:-12] + png_chunk(b"tEXt", note) + png[-12:]
+
+        raw = sized_png(1000)
+        alias = self.cwd / "alias.png"
+        os.link(self.local_png, alias)
+        payload = {
+            "tool_input": {"file_path": str(alias)},
+            "tool_response": {"type": "image", "file": {"type": "image/png", "base64": b64(raw)}},
+        }
+        copy = self.root / "copy.png"
+        result = {"changed": True, "path": str(copy), "mime": "image/png", "orig_dims": [64, 32], "new_dims": [64, 32]}
+        external = self.root / "external"
+        external.write_text(
+            f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+            f"assert Path(sys.argv[1]).read_bytes() == {raw!r}\nprint({json.dumps(result)!r})\n"
+        )
+        external.chmod(0o700)
+        os.environ.update(IMGSKIM_STATS="1", IMGSKIM_BIN=str(external))
+        copy.write_bytes(sized_png(950))
+        proc = invoke_script(READ, payload=payload)
+        self.assertTrue(proc.stdout, "1,000 字节的授权响应应接受 950 字节的副本")
+        output = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual(base64.b64decode(output["file"]["base64"]), copy.read_bytes())
+        copy.write_bytes(sized_png(951))
+        self.assertFalse(invoke_script(READ, payload=payload).stdout)
+        stats = imgskim_common.read_stats()
+        self.assertEqual((stats["changed_runs"], stats["saved_bytes"]), (1, 50))
+        self.assertTrue(alias.samefile(self.local_png))
+        self.assertEqual(alias.read_bytes(), self.png_bytes)
+        self.assertFalse(list(self.root.glob("imgskim-*")))
+
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp 合成透明 WebP 并解码 JPEG")
     def test_external_jpeg_requires_confirmed_opacity_without_sips(self):
         # 与 JPEG 候选同尺寸，首像素透明，保留足够的像素差异以满足体积门槛。
