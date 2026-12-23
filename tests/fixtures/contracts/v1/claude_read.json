@@ -37,7 +37,13 @@
         }
       },
       "expect_event": "PostToolUse",
-      "expect_mime": "image/webp"
+      "expect_mime": "image/webp",
+      "expect_dimensions": {
+        "originalWidth": 1600,
+        "originalHeight": 180,
+        "displayWidth": 1280,
+        "displayHeight": 144
+      }
     },
     {
       "name": "non_dict_payload_degrades_safely",

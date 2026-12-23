@@ -2,12 +2,20 @@
   "schema_version": "1.0",
   "agent": "codex",
   "hook": "hooks/codex/shrink_view_image.py",
-  "source": "Codex CLI PreToolUse hook protocol (view_image)",
+  "source": "Codex CLI 0.179.0 PreToolUse (view_image) · https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/hooks/schema/generated/pre-tool-use.command.input.schema.json",
   "cases": [
     {
       "name": "remote_https_ignored",
       "input": {
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "transcript_path": null,
         "cwd": "{{CWD}}",
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5",
+        "permission_mode": "default",
+        "tool_name": "view_image",
+        "tool_use_id": "call-1",
         "tool_input": {
           "path": "https://example.com/image.png"
         }
@@ -17,7 +25,15 @@
     {
       "name": "remote_flag_relative_path_matching_local_file_ignored",
       "input": {
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "transcript_path": null,
         "cwd": "{{CWD}}",
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5",
+        "permission_mode": "default",
+        "tool_name": "view_image",
+        "tool_use_id": "call-1",
         "tool_target_is_remote": true,
         "tool_input": {
           "path": "{{LOCAL_PNG}}"
@@ -28,7 +44,15 @@
     {
       "name": "remote_flag_absolute_path_matching_local_file_ignored",
       "input": {
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "transcript_path": null,
         "cwd": "{{CWD}}",
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5",
+        "permission_mode": "default",
+        "tool_name": "view_image",
+        "tool_use_id": "call-1",
         "tool_target_is_remote": true,
         "tool_input": {
           "path": "{{LOCAL_PNG_ABS}}"
@@ -38,6 +62,25 @@
     },
     {
       "name": "review_only_ignored",
+      "input": {
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "transcript_path": null,
+        "cwd": "{{CWD}}",
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5",
+        "permission_mode": "default",
+        "tool_name": "view_image",
+        "tool_use_id": "call-1",
+        "tool_input": {
+          "path": "{{LOCAL_PNG}}"
+        },
+        "review_only": true
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "legacy_nested_review_only_ignored",
       "input": {
         "cwd": "{{CWD}}",
         "tool_input": {
@@ -68,10 +111,19 @@
       "name": "valid_local_image_rewritten_with_allow_pair",
       "requires_webp": true,
       "input": {
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "transcript_path": null,
         "cwd": "{{CWD}}",
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5",
+        "permission_mode": "default",
+        "tool_name": "view_image",
+        "tool_use_id": "call-1",
         "tool_input": {
           "path": "{{LOCAL_PNG}}",
-          "detail": "auto"
+          "detail": "original",
+          "environment_id": "local"
         }
       },
       "expect_event": "PreToolUse",

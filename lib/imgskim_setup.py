@@ -3,9 +3,10 @@
 import json
 import os
 import shlex
+import shutil
 import stat
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 AGENT_SPECS = {
     "codex": {
@@ -26,21 +27,56 @@ AGENT_SPECS = {
 }
 
 
+def _command_script(command, args=None):
+    """只识别直接调用一个绝对路径脚本的 Python 命令。"""
+    if not isinstance(command, str):
+        return None
+    if args is None:
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            return None
+    elif isinstance(args, list) and all(isinstance(arg, str) for arg in args):
+        parts = [command, *args]
+    else:
+        return None
+    if len(parts) == 2:
+        exe = PureWindowsPath(parts[0])
+        if parts[0] not in ("python3", "/usr/bin/python3", "python", "python.exe") and not (
+            exe.is_absolute() and exe.name.lower() in ("python.exe", "python3.exe")
+        ):
+            return None
+    elif len(parts) != 3 or parts[:2] != ["py", "-3"]:
+        return None
+    # 模板占位符始终按 POSIX 解析，不能交给 Windows 的 os.path.isabs。
+    win_path = PureWindowsPath(parts[-1])
+    if win_path.is_absolute():
+        return win_path
+    path = PurePosixPath(parts[-1])
+    return path if path.is_absolute() else None
+
+
 def _hook_script(hook):
-    """只识别新旧示例中的 Python 直调命令，保留包装命令和自定义参数。"""
-    if not isinstance(hook, dict) or hook.get("type") != "command" or not isinstance(hook.get("command"), str):
+    """有多个平台命令时，只管理指向同一脚本的条目，保留自定义覆盖。"""
+    if not isinstance(hook, dict) or hook.get("type") != "command":
         return None
-    try:
-        args = shlex.split(hook["command"])
-    except ValueError:
-        return None
-    if len(args) != 2 or args[0] not in ("python3", "/usr/bin/python3"):
-        return None
-    return Path(args[1]) if os.path.isabs(args[1]) else None
+    script = _command_script(hook.get("command"), hook.get("args"))
+    for key in ("commandWindows", "command_windows"):
+        if key in hook and _command_script(hook[key]) != script:
+            return None
+    return script
 
 
 def _render_example(example_path, repo_root):
     template = json.loads(Path(example_path).read_text(encoding="utf-8"))
+    windows = isinstance(repo_root, PureWindowsPath)
+    launcher = ["py", "-3"] if windows and shutil.which("py") else ["python"]
+    # Windows 上 Claude 使用 Git Bash 或 PowerShell，双引号内仍会展开变量和命令。
+    use_args = (
+        windows
+        and Path(example_path).name == Path(AGENT_SPECS["claude"]["example"]).name
+        and any(char in str(repo_root) for char in "$`")
+    )
     for events in template.values():
         for groups in events.values():
             for group in groups:
@@ -48,8 +84,16 @@ def _render_example(example_path, repo_root):
                     script = _hook_script(hook)
                     if script is None:
                         raise ValueError(f"无法识别 Hook 模板命令：{example_path}")
-                    relative = script.relative_to("/path/to/imgskim")
-                    hook["command"] = shlex.join(["python3", str(repo_root / relative)])
+                    target = (repo_root / script.relative_to("/path/to/imgskim")).as_posix()
+                    hook["command"] = shlex.join(["python3", target])
+                    if not windows:
+                        hook.pop("commandWindows", None)
+                    elif use_args:
+                        hook["command"] = launcher[0]
+                        hook["args"] = [*launcher[1:], target]
+                    else:
+                        key = "commandWindows" if "commandWindows" in hook else "command"
+                        hook[key] = f'{" ".join(launcher)} "{target}"'
     return template
 
 
@@ -70,12 +114,21 @@ def _merge_event_groups(existing_groups, template_groups):
             merged.append(json.loads(json.dumps(tpl_group)))
             changed = True
             continue
-        installed = {_hook_script(h) for grp in matches for h in grp["hooks"]}
+        installed = {_hook_script(h): h for grp in matches for h in grp["hooks"]}
         for hook in tpl_hooks:
             script = _hook_script(hook)
-            if script not in installed:
-                matches[0]["hooks"].append(dict(hook))
-                installed.add(script)
+            previous = installed.get(script)
+            if previous is None:
+                installed[script] = dict(hook)
+                matches[0]["hooks"].append(installed[script])
+                changed = True
+            elif (
+                isinstance(script, PureWindowsPath)
+                and previous["command"] == shlex.join(["python3", str(script)])
+                and not previous.keys() & {"args", "commandWindows", "command_windows"}
+            ):
+                # 仅升级旧版在 Windows 上生成的 POSIX 命令，保留超时等用户设置。
+                previous.update({key: hook[key] for key in ("command", "commandWindows", "args") if key in hook})
                 changed = True
 
     return merged, changed
@@ -90,10 +143,11 @@ def _remove_imgskim_groups(existing_groups, template_groups):
             kept_groups.append(grp)
             continue
         managed = {
-            _hook_script(hook)
+            script
             for template in template_groups
             if template.get("matcher") == grp.get("matcher")
             for hook in template["hooks"]
+            if (script := _hook_script(hook)) is not None
         }
         kept_hooks = [h for h in grp["hooks"] if _hook_script(h) not in managed]
         removed_count += len(grp["hooks"]) - len(kept_hooks)
