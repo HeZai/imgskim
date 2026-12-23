@@ -118,6 +118,39 @@ def detect_image_format(path):
     return None
 
 
+def is_static_8bit_png(path):
+    """仅允许可无损表示的 8 位静态 PNG，APNG 的 acTL 位于首个 IDAT 前。"""
+    with open(path, "rb") as source:
+        header = source.read(33)
+        if len(header) != 33 or header[8:16] != b"\x00\x00\x00\x0dIHDR" or header[24] != 8:
+            return False
+        while header := source.read(8):
+            if len(header) != 8 or header[4:] in (b"acTL", b"IEND"):
+                return False
+            if header[4:] == b"IDAT":
+                return True
+            source.seek(int.from_bytes(header[:4], "big") + 4, os.SEEK_CUR)
+    return False
+
+
+def _is_lossless_webp(path):
+    """缓存即使尺寸正确也可能被截断或被同尺寸的有损预览覆盖。"""
+    with open(path, "rb") as source:
+        header = source.read(12)
+        size = os.fstat(source.fileno()).st_size
+        if header[:4] != b"RIFF" or header[8:] != b"WEBP" or int.from_bytes(header[4:8], "little") + 8 != size:
+            return False
+        # cwebp 保留元数据时，无损图像块前可能有扩展头和色彩配置。
+        while len(chunk := source.read(8)) == 8:
+            length = int.from_bytes(chunk[4:], "little")
+            if chunk[:4] == b"VP8L":
+                return length > 5 and source.tell() + length <= size and source.read(1) == b"\x2f"
+            if chunk[:4] not in (b"VP8X", b"ICCP"):
+                return False
+            source.seek(length + length % 2, os.SEEK_CUR)
+    return False
+
+
 def read_tiff_dims(f, head):
     """读取经典 TIFF 第一个图像目录中的 ImageWidth 和 ImageLength。"""
     order = "<" if head[:2] == b"II" else ">"
@@ -270,13 +303,18 @@ def build_ffmpeg_command(executable, source, target, fmt, size, max_edge, qualit
     return cmd
 
 
-def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_format=None, lossless=False):
+def encode(
+    encoder, source, target, size, max_edge, quality, deadline, *, img_format=None, lossless=False, exact_png=False
+):
     """调用选定编码器执行转码，并验证输出图片尺寸。"""
     name, executable = encoder
     width, height = size
     resize = max_edge is not None and all(size) and max(size) > max_edge
     if name == "cwebp":
-        options = ["-z", "7"] if lossless else ["-q", str(quality), "-m", "4"]
+        options = ["-z", "7"] if lossless or exact_png else ["-q", str(quality), "-m", "4"]
+        if exact_png:
+            # 透明区域的 RGB 也可能参与后续编辑，保留色彩配置和方向信息。
+            options += ["-exact", "-metadata", "icc,exif"]
         cmd = [executable, "-quiet", *options]
         if resize:
             cmd += ["-resize", str(max_edge), "0"] if width >= height else ["-resize", "0", str(max_edge)]
@@ -388,6 +426,7 @@ def slim_image(
     min_bytes=200000,
     no_resize=False,
     *,
+    exact_png=False,
     deadline=None,
     dry_run=False,
     output_dir=None,
@@ -460,6 +499,10 @@ def slim_image(
     encoder, err_reason = _select_encoder(ext, img_format)
     if not encoder:
         return unchanged(err_reason)
+    if exact_png:
+        if img_format != "png" or encoder[0] != "cwebp" or not all(size):
+            return unchanged("unsupported_format")
+        no_resize = True
 
     out_ext = ".jpg" if encoder[0] == "sips" else ".webp"
 
@@ -480,6 +523,9 @@ def slim_image(
     # 本地文件沿用旧缓存键，内联图片只按已授权的响应内容识别，不依赖临时路径。
     identity = (real_in, st.st_mtime_ns) if content_digest is None else (content_digest, ext)
     key = (*identity, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
+    if exact_png:
+        # 原尺寸无损副本不能复用普通有损缓存，也不受预览尺寸或质量设置影响。
+        key = ("exact-png", *identity, st.st_size, encoder)
     digest = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
 
@@ -488,6 +534,8 @@ def slim_image(
         if not all(dims) or (not no_resize and max(dims) > max_edge):
             return None
         if no_resize and all(size) and dims != size:
+            return None
+        if exact_png and not _is_lossless_webp(path):
             return None
         return dims
 
@@ -518,7 +566,11 @@ def slim_image(
                     size = read_dims_fast(source)
                 target = Path(work) / ("result" + out_ext)
                 edge = None if no_resize else max_edge
-                dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
+                dims = encode(
+                    encoder, source, target, size, edge, quality, deadline, img_format=img_format, exact_png=exact_png
+                )
+                if exact_png and (dims != size or not _is_lossless_webp(target)):
+                    return unchanged("encode_failed")
                 if not all(size):
                     # 文件头和系统工具都无法识别尺寸时，用首次未缩放的输出测量。
                     size = dims
@@ -527,7 +579,12 @@ def slim_image(
                 if not all(dims) or (not no_resize and max(dims) > max_edge):
                     return unchanged("encode_failed")
                 new_bytes = target.stat().st_size
-                if img_format == "png" and encoder[0] == "cwebp" and not has_byte_savings(st.st_size, new_bytes):
+                if (
+                    not exact_png
+                    and img_format == "png"
+                    and encoder[0] == "cwebp"
+                    and not has_byte_savings(st.st_size, new_bytes)
+                ):
                     # 复用原截止时间与缩放参数，从原图重试，绝不转码有损副本。
                     retry_dims = encode(encoder, real_in, target, size, edge, quality, deadline, lossless=True)
                     if retry_dims != dims:

@@ -30,11 +30,23 @@ Prompt Caching 只省 Token 费用，不省上行流量。无状态 HTTP 重放�
 | 组件 | 适用端与协议范围 | 作用 |
 | :--- | :--- | :--- |
 | `bin/imgskim` | 共享核心 CLI（`lib/imgskim_core.py`） | 支持单文件与批量/目录压缩、`--dry-run`、安全 `--output-dir`、`--doctor`、`--cache-status`/`--cache-clean`、`--stats` 及 `--init`/`--uninstall`，原图零改动。 |
-| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse`（`view_image`） | 仅对 `cwd` 内的规范化普通本地图片转码，合法改写保持 `permissionDecision: "allow"` 与 `updatedInput` 配对；远程 URL、`review_only`、越界或软链接越界、无法判定 `cwd` 时直接放行交由原工具授权。 |
+| `hooks/codex/shrink_view_image.py` | Codex `PostToolUse`（`image_genimagegen`）和 `PreToolUse`（`view_image`） | 生成或编辑后缓存预览。读图仅处理 `cwd` 内本地图片和当前会话生图，改写时配对返回 `permissionDecision: "allow"` 与 `updatedInput`。跳过远程目标、`review_only`、越界软链接及无法确认的工作目录。 |
 | `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse`（`Read`） | 只压缩 `Read` 已获准返回的图片，不重新读取磁盘原文件；先校验 MIME，对含可信尺寸的小 JPEG/WebP 快速跳过。 |
 | `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse`（MCP） | 通过 `updatedToolOutput` 压缩 MCP 返回的 Base64 图片，多图支持有界并发（保序、共享总预算、单图失败回退）；`computer` 类工具自动 `--no-resize` 保持点击坐标不变。 |
 | `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | 阻止（或提醒）未传落盘路径（`filePath`/`filename`）的内联 `fullPage` 整页截图。 |
-| `hooks/agy/image_guard.py` | Antigravity `PreToolUse`（`read_file`/`view_file`） | 未显式指定 `MediaResolution` 时设为 `low`（命中细节关键词设为 `medium`），保留其余 `ImageOptions` 字段、`.orig.` 与软链接规则及显式分辨率。（AGY 不支持 PostToolUse 图片内容改写。） |
+| `hooks/agy/image_guard.py` | Antigravity `PostToolUse`（`generate_image`）和 `PreToolUse`（`read_file`/`view_file`） | 生成或编辑后缓存预览，回看生图时仅在 `low` 档使用副本。读图默认 `low`，命中细节关键词时默认 `medium`，保留显式分辨率和其余 `ImageOptions`。 |
+
+### 内置生图、编辑与会话缓存
+
+升级后重新运行 `imgskim --init codex` 和 `imgskim --init agy` 补齐生图 Hook，在 Codex 的 `/hooks` 中检查新增命令。生成或编辑成功后，Hook 为本次落盘的图片生成私有预览。未命中缓存时，回看也可按需生成。只有实际采用的预览计入节省统计。
+
+- **Codex** 识别 `$CODEX_HOME/generated_images/<session_id>/`（默认位于 `~/.codex`）和 `<cwd>/generated_images/`。按最近图片编辑可能选中刚回看的图片，因此生图 PNG 只使用原尺寸无损 WebP，保留透明像素的 RGB。指定 `detail: "original"` 或 `"high"` 时读取原图。
+- **AGY** 识别 `~/.gemini/antigravity*/brain/<会话 ID>/` 下的生图，包括 `image-generator` 子代理保存到主会话的图片。JPEG 的 `low` 预览可有损压缩和缩放，`medium`、`high` 使用原图。编辑请引用原始保存路径。两端均保留原图和编辑参考图参数。
+- **生图 PNG** 仅处理 8 位静态图，使用 `cwebp -z 7 -exact` 和独立缓存。缺少 `cwebp`、显式配置外部 `IMGSKIM_BIN`、超时或节省不足 5% 时保留原图。
+
+[Codex](https://learn.chatgpt.com/docs/hooks#posttooluse) 和 [AGY](https://antigravity.google/docs/hooks/#posttooluse) 的 Hook 保留首次返回的内联图片。**节省的是后续回看的图片字节**。imgskim 不改写既有会话历史和提示缓存键，服务端是否命中缓存由平台决定。
+
+一次真实会话回归中，两端都完成了生成、回看、引用原图编辑和再次回看。Codex CLI 0.179.0 的首张 PNG 从 3,238,320 降到 2,111,804 字节（−34.8%），AGY 1.6.2 通过 ACP 回看的首张 JPEG 从 790,067 降到 102,766 字节（−87.0%）。两端编辑后均观察到上下文缓存命中。
 
 ## 编码器支持与 Linux 回退说明
 
@@ -116,11 +128,11 @@ imgskim --reset-stats
 
 ### 何时保留原图
 
-CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5%** 的副本。缩放和命中缓存时也按同一标准判断。原图为 1000 字节时，950 字节的副本可用，951 字节的副本会被拒绝。
+CLI 和三端 Hook 只采用实际文件体积比原图**至少减少 5%** 的副本。缩放和命中缓存时也按同一标准判断。原图为 1000 字节时，950 字节的副本可用，951 字节的副本会被拒绝。
 
 候选均未达标时，CLI 返回原路径、原始尺寸和字节数，JSON 中为 `changed=false`、`reason=no_gain`。即使指定 `--output-dir` 也不会输出副本，此时原图长边可能超过目标值。Hook 保留原路径或内联图片，MCP 的 `offload` 模式仍会保存原图。
 
-### PNG 自适应 WebP 无损回退
+### 普通 PNG 自适应 WebP 无损回退（生图 PNG 除外）
 
 首次编码沿用普通档（1280px、q78）或细节档（2048px、q85），也会采用用户指定的尺寸和质量。只有 PNG 首次节省不足 5% 且可用 `cwebp` 时，才从原始 PNG 以 `-z 7` 重试一次。两次编码共用超时预算和缩放策略。无损编码保留的是**缩放后的像素**。使用 `--no-resize` 或 MCP computer-use 时，两次都保持原始尺寸和坐标。重试失败、超时或仍未达标时保留原图。
 
@@ -167,7 +179,7 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 
 ## 缓存清理
 
-CLI 和 Codex 会复用未变动文件的合格副本。默认情况下，Claude Code 的 `Read` 和 MCP `shrink` 按已授权响应的图片内容和编码参数复用合格副本。内联原图只写入临时目录，私有缓存中的副本可跨会话保留至清理时。显式指定 `IMGSKIM_BIN` 时内联缓存仅本次有效，MCP `offload` 仅保留最终落盘文件。
+CLI、Codex 和 AGY 生图回看会复用未变动文件的合格副本。默认情况下，Claude Code 的 `Read` 和 MCP `shrink` 按已授权响应的图片内容和编码参数复用合格副本。内联原图只写入临时目录，私有缓存中的副本可跨会话保留至清理时。显式指定 `IMGSKIM_BIN` 时内联缓存仅本次有效，MCP `offload` 仅保留最终落盘文件。
 
 **自动清理默认关闭。** 默认情况下，缓存保存在当前用户的私有缓存根目录（优先 `XDG_CACHE_HOME`、`~/Library/Caches` 或 `~/.cache`，不可用时回退系统临时目录）下的 `imgskim-<UID>/`，目录权限 `0700`、文件权限 `0600`（非 POSIX 环境自动安全降级）。可通过 `IMGSKIM_CACHE_DIR` 指定自定义父目录。
 

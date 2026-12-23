@@ -30,11 +30,23 @@ Each agent supports a different upstream hook protocol. `imgskim` aligns strictl
 | Component | Target & Upstream Hook Scope | What It Does |
 | :--- | :--- | :--- |
 | `bin/imgskim` | Shared CLI (`lib/imgskim_core.py`) | Compresses single files or batches/directories into private copies (or `--output-dir`), with `--dry-run`, `--doctor`, `--cache-status`, `--cache-clean`, `--stats`, and `--init`/`--uninstall`. Originals stay intact. |
-| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` (`view_image`) | Rewrites normalized regular image paths inside `cwd` to slim WebP copies (`permissionDecision: "allow"` paired with `updatedInput`). Ignores remote URLs, `review_only`, out-of-`cwd` paths, and symlink escapes so the original tool handles authorization. |
+| `hooks/codex/shrink_view_image.py` | Codex `PostToolUse` (`image_genimagegen`) and `PreToolUse` (`view_image`) | Caches previews after generation and edits. Rewrites reads of local files inside `cwd` and images generated in the current session, pairing `permissionDecision: "allow"` with `updatedInput`. Skips remote targets, `review_only`, symlink escapes and unknown working directories. |
 | `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse` (`Read`) | Compresses image data returned by an authorized `Read` without re-reading user files from disk. Checks MIME first and fast-skips small JPEG/WebP with trusted dimensions. |
 | `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse` (MCP) | Compresses Base64 MCP images via `updatedToolOutput` with bounded multi-image concurrency (preserving order & shared deadline). Uses `--no-resize` for `computer` tools to preserve click coordinates. |
 | `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | Blocks (or warns on) inline `fullPage` screenshots unless a disk path (`filePath`/`filename`) is passed. |
-| `hooks/agy/image_guard.py` | Antigravity `PreToolUse` (`read_file`/`view_file`) | Sets `ImageOptions.MediaResolution` to `low` (or `medium` on detail keywords) while preserving other `ImageOptions`, `.orig.` bypass, symlinks, and explicit `medium`/`high`. (AGY does not support PostToolUse image rewriting.) |
+| `hooks/agy/image_guard.py` | Antigravity `PostToolUse` (`generate_image`) and `PreToolUse` (`read_file`/`view_file`) | Caches generated and edited images for `low` resolution reads. Defaults to `low` or `medium` on detail keywords, preserving explicit resolution and other `ImageOptions`. |
+
+### Built-in image generation, editing and session caching
+
+After upgrading, rerun `imgskim --init codex` and `imgskim --init agy` to add the generation hooks. Review the new commands in Codex with `/hooks`. After each successful generation or edit, imgskim caches a private preview of the saved output. A later read can also build a missing preview. Savings statistics count only previews used for reads.
+
+- **Codex** recognizes `$CODEX_HOME/generated_images/<session_id>/` (under `~/.codex` by default) and `<cwd>/generated_images/`. Editing the most recent image can select the last preview. Generated PNG previews therefore use full-size lossless WebP, including RGB values under transparent pixels. Request `detail: "original"` or `"high"` to read the original file.
+- **AGY** recognizes images in `~/.gemini/antigravity*/brain/<conversation_id>/`, including images the `image-generator` subagent saves in its parent conversation. JPEG previews at `low` can use lossy compression and resizing. Both `medium` and `high` read the original. Use the original saved path for edits. Both agents keep original files and edit references intact.
+- **Generated PNGs** must be static and 8-bit. They use `cwebp -z 7 -exact` and a separate cache key. Missing `cwebp`, an external `IMGSKIM_BIN`, a timeout or savings below 5% leave the original path in place.
+
+The [Codex](https://learn.chatgpt.com/docs/hooks#posttooluse) and [AGY](https://antigravity.google/docs/hooks/#posttooluse) hooks preserve the initial inline image. **Savings apply to image bytes on subsequent reads.** imgskim leaves existing conversation history and prompt cache keys untouched. Each provider controls server-side cache hits.
+
+In live sessions, both agents generated an image, viewed it, edited the original and viewed both versions again. The first Codex CLI 0.179.0 PNG went from 3,238,320 to 2,111,804 bytes on read (−34.8%). The first AGY 1.6.2 JPEG read via ACP went from 790,067 to 102,766 bytes (−87.0%). Both sessions reported cached input after editing.
 
 ## Encoder Support & Linux Fallback
 
@@ -116,11 +128,11 @@ imgskim --reset-stats
 
 ### When imgskim keeps the original
 
-The CLI, Codex, and Claude Code use a copy only if its actual file size is **at least 5% smaller** than the original. This includes resized images and cache hits. For a 1,000-byte original, 950 bytes qualifies and 951 bytes does not.
+The CLI and all three agents use a copy only if its actual file size is **at least 5% smaller** than the original. This includes resized images and cache hits. For a 1,000-byte original, 950 bytes qualifies and 951 bytes does not.
 
 If no candidate meets the threshold, the CLI returns the original path, dimensions, and byte count with `changed=false` and `reason=no_gain`. It publishes no copy, even with `--output-dir`. The original may exceed the target long edge. Hooks leave the path or inline image unchanged. MCP `offload` still saves the original bytes.
 
-### Adaptive lossless WebP for PNGs
+### Adaptive lossless WebP for ordinary PNGs (excludes generated previews)
 
 The first pass uses the normal (1280px, q78) or detail (2048px, q85) settings, including any size or quality overrides. Only when a PNG misses the 5% threshold and `cwebp` is available does imgskim retry once with `-z 7`, reading the original PNG again. Both passes share one timeout and the same resize policy. Lossless encoding preserves the **resized pixels**. With `--no-resize` or MCP computer-use, both passes keep the original dimensions and coordinates. If the retry fails, runs out of time, or misses the threshold, imgskim keeps the original.
 
@@ -167,7 +179,7 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 
 ## Cache Cleanup
 
-The CLI and Codex reuse qualifying copies for unchanged local files. By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
+The CLI, Codex and AGY generated-image reads reuse qualifying copies for unchanged local files. By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
 
 **Automatic cleanup is off by default.** By default, `imgskim` stores private copies in a user-private cache root (`XDG_CACHE_HOME`, `~/Library/Caches`, or `~/.cache`, falling back to the system temp directory) under `imgskim-<UID>/` with directory mode `0700` and file mode `0600` (with safe non-POSIX degradation). Set `IMGSKIM_CACHE_DIR` to choose a custom parent directory.
 

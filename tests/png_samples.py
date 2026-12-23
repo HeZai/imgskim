@@ -6,13 +6,14 @@ import struct
 import zlib
 
 
-def make_png(width=1600, height=180, compression=0, *, rows=None):
+def make_png(width=1600, height=180, compression=0, *, rows=None, alpha=False):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", width, height, 8, 6 if alpha else 2, 0, 0, 0)
     if rows is None:
-        rows = [b"\x10\x80\xf0" * width] * height
+        pixel = b"\x10\x80\xf0\xff" if alpha else b"\x10\x80\xf0"
+        rows = [pixel * width] * height
     pixels = b"".join(b"\0" + row for row in rows)
     return (
         b"\x89PNG\r\n\x1a\n"

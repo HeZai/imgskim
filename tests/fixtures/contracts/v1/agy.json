@@ -2,8 +2,73 @@
   "schema_version": "1.0",
   "agent": "agy",
   "hook": "hooks/agy/image_guard.py",
-  "source": "Antigravity (AGY) PreToolUse hook protocol (read_file / view_file)",
+  "source": "Antigravity PreToolUse (read_file / view_file) and PostToolUse (generate_image)",
   "cases": [
+    {
+      "name": "image_generator_saves_in_root_conversation_and_keeps_media",
+      "requires_webp": true,
+      "input": {
+        "hookEventName": "PostToolUse",
+        "conversationId": "child",
+        "rootConversationId": "session-1",
+        "artifactDirectoryPath": "{{AGY_CHILD_DIR}}",
+        "toolCall": {"name": "generate_image", "args": {"ImageName": "cover", "ImagePaths": ["{{LOCAL_PNG_ABS}}"]}},
+        "result": "Duration: 16s\nGenerated image is saved at {{AGY_DIR}}/cover_1797912345678.png.",
+        "error": ""
+      },
+      "expect_empty": true,
+      "expect_preview_for": "{{AGY_DIR}}/cover_1797912345678.png"
+    },
+    {
+      "name": "generated_image_read_uses_preview_and_keeps_options",
+      "requires_webp": true,
+      "input": {
+        "hookEventName": "PreToolUse",
+        "conversationId": "session-1",
+        "artifactDirectoryPath": "{{AGY_DIR}}",
+        "toolCall": {
+          "name": "read_file",
+          "args": {"Path": "{{AGY_DIR}}/cover_1797912345678.png", "ImageOptions": {"CustomFlag": true}}
+        }
+      },
+      "expect_decision": "allow",
+      "expect_resolution": "low",
+      "expect_preserved_option": ["CustomFlag", true],
+      "expect_preview_for": "{{AGY_DIR}}/cover_1797912345678.png"
+    },
+    {
+      "name": "unrelated_conversation_rejected",
+      "input": {
+        "hookEventName": "PostToolUse",
+        "conversationId": "child",
+        "rootConversationId": "other-session",
+        "artifactDirectoryPath": "{{AGY_CHILD_DIR}}",
+        "toolCall": {"name": "generate_image", "args": {"ImageName": "cover"}},
+        "result": "Duration: 16s\nGenerated image is saved at {{AGY_DIR}}/cover_1797912345678.png."
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "generation_failure_preserves_result",
+      "input": {
+        "hookEventName": "PostToolUse",
+        "conversationId": "session-1",
+        "artifactDirectoryPath": "{{AGY_DIR}}",
+        "toolCall": {"name": "generate_image", "args": {"ImageName": "cover"}},
+        "result": "Generated image is saved at {{AGY_DIR}}/cover_1797912345678.png.",
+        "error": "failed"
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "malformed_generation_result_preserves_media",
+      "input": {
+        "hookEventName": "PostToolUse",
+        "toolCall": {"name": "generate_image", "args": {}},
+        "result": {"image": "unknown"}
+      },
+      "expect_empty": true
+    },
     {
       "name": "normal_png_sets_low",
       "input": {

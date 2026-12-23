@@ -23,6 +23,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^image_genimagegen$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/path/to/imgskim/hooks/codex/shrink_view_image.py\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

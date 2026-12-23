@@ -11,6 +11,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^generate_image$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/path/to/imgskim/hooks/agy/image_guard.py\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

@@ -4,13 +4,14 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, debug_log, has_byte_savings, image_limits, record_stats
-from imgskim_core import slim_image
+from imgskim_common import ENCODE_SECONDS, EXT_BY_MIME, bypass, debug_log, has_byte_savings, image_limits, record_stats
+from imgskim_core import detect_image_format, is_static_8bit_png, slim_image
 
 # 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
 HOOK_SECONDS = ENCODE_SECONDS + 2
@@ -63,6 +64,7 @@ def run_imgskim(
     quality=None,
     min_bytes=200000,
     no_resize=False,
+    exact_png=False,
     cache_root=None,
     content_digest=None,
     inline_temp_dir=None,
@@ -81,6 +83,9 @@ def run_imgskim(
 
     # 若显式配置了 IMGSKIM_BIN 或传入原始 CLI options，则走外部子进程。
     if os.environ.get("IMGSKIM_BIN") or options:
+        if exact_png:
+            # 旧版外部 CLI 没有原尺寸、逐像素无损的编码契约。
+            return None
         cli_opts = list(options)
         if max_edge is not None:
             cli_opts.extend(["--max-edge", str(max_edge)])
@@ -104,6 +109,7 @@ def run_imgskim(
             quality=quality,
             min_bytes=min_bytes,
             no_resize=no_resize,
+            exact_png=exact_png,
             deadline=encode_deadline,
             cache_dir=cache_root,
             content_digest=content_digest,
@@ -119,6 +125,38 @@ def run_imgskim(
     if isinstance(result, dict) and result.get("changed") and isinstance(result.get("path"), str):
         return result
     return None
+
+
+def generated_preview(path, *, warm=False):
+    """仅处理协议适配器确认的会话产物。生图后预热，读图时才记录实际采用的副本。"""
+    deadline = time.monotonic() + 3.5
+    try:
+        if not path.is_absolute() or bypass(path) or os.path.realpath(path) != str(path):
+            return None
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        fmt = detect_image_format(path)
+        if fmt == "png":
+            if path.suffix.lower() != ".png" or not is_static_8bit_png(path):
+                return None
+        elif fmt != "jpeg" or path.suffix.lower() not in (".jpg", ".jpeg"):
+            return None
+    except (OSError, ValueError):
+        return None
+
+    # AGY 的读图 Hook 只有 5 秒，预热和按需转码都要给原工具留出时间。
+    # Codex 按最近图片编辑时会选中回看内容。PNG 预览必须与原图逐像素一致。
+    result = run_imgskim(str(path), deadline=deadline, exact_png=fmt == "png", track_stats=False)
+    if not result:
+        return None
+    # PNG 可能包含透明通道，不能用 JPEG 预览替换。外部 CLI 的输出也要核对实际格式。
+    preview_format = detect_image_format(result["path"])
+    if preview_format != "webp" and not (fmt == "jpeg" and preview_format == "jpeg"):
+        return None
+    if not warm:
+        record_stats(result)
+    return result
 
 
 def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None, track_stats=True, reuse_cache=True):

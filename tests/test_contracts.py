@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -92,8 +93,16 @@ class ContractAndRegressionTests(unittest.TestCase):
 
     # --- Group 1: Versioned 3-agent contract fixtures ---
     def test_contract_fixtures_v1(self):
+        codex_dir = Path.home() / ".codex/generated_images/session-1"
+        agy_dir = Path.home() / ".gemini/antigravity-cli/brain/session-1"
+        for image in (codex_dir / "exec-123.png", agy_dir / "cover_1797912345678.png"):
+            image.parent.mkdir(parents=True)
+            image.write_bytes(self.png_bytes)
         placeholders = {
             "{{CWD}}": str(self.cwd),
+            "{{CODEX_DIR}}": str(codex_dir),
+            "{{AGY_DIR}}": str(agy_dir),
+            "{{AGY_CHILD_DIR}}": str(agy_dir.parent / "child"),
             "{{LOCAL_PNG}}": "screen.png",
             "{{LOCAL_PNG_ABS}}": str(self.local_png),
             "{{PNG_B64}}": b64(self.png_bytes),
@@ -110,10 +119,24 @@ class ContractAndRegressionTests(unittest.TestCase):
                     continue
                 with self.subTest(fixture=fixture_path.name, case=case["name"]):
                     payload = substitute_placeholders(case["input"], placeholders)
-                    extra_env = case.get("env") or {}
+                    cache = self.cache_dir / case["name"]
+                    extra_env = {"IMGSKIM_CACHE_DIR": str(cache), **case.get("env", {})}
                     proc = invoke_script(hook_script, payload=payload, **extra_env)
                     out = json.loads(proc.stdout) if proc.stdout.strip() else {}
 
+                    if "expect_preview_for" in case:
+                        source = Path(substitute_placeholders(case["expect_preview_for"], placeholders))
+                        self.assertEqual(source.read_bytes(), self.png_bytes)
+                        copies = list(cache.glob("*/skim-*.webp"))
+                        self.assertEqual(len(copies), 1)
+                        self.assertTrue(imgskim_common.has_byte_savings(len(self.png_bytes), copies[0].stat().st_size))
+                        if hook_script == CODEX and out:
+                            updated = out["hookSpecificOutput"]["updatedInput"]
+                            self.assertEqual(updated, dict(payload["tool_input"], path=str(copies[0])))
+                        if hook_script == AGY and out:
+                            self.assertEqual(out["overwrite"]["Path"], str(copies[0]))
+                    elif case.get("expect_empty"):
+                        self.assertFalse(cache.exists())
                     if case.get("expect_empty"):
                         self.assertEqual(out, {})
                     if "expect_event" in case:
@@ -215,7 +238,245 @@ class ContractAndRegressionTests(unittest.TestCase):
                 self.assertNotIn("Traceback", proc.stderr)
         self.assertFalse(self.cache_dir.exists())
 
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_codex_generated_preview_cache_preserves_original_and_counts_only_reads(self):
+        home = self.root / "codex home"
+        image = home / "generated_images/current/exec-456.png"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(self.png_bytes)
+        env = {"CODEX_HOME": str(home), "IMGSKIM_STATS": "1"}
+        meta = {"cwd": str(self.cwd), "session_id": "current"}
+        post = dict(
+            meta,
+            hook_event_name="PostToolUse",
+            tool_name="image_genimagegen",
+            tool_use_id="exec-456",
+            tool_input={"referenced_image_paths": [str(self.local_png)]},
+            tool_response=[
+                {"type": "input_image", "image_url": "data:image/png;base64,..."},
+                {"type": "input_text", "text": f"Generated images are saved to {image.parent} as {image} by default."},
+            ],
+        )
+        self.assertEqual(invoke_script(CODEX, payload=post, **env).stdout, "")
+        (preview,) = imgskim_common.cache_dir_path().glob("skim-*.webp")
+        self.assertEqual(imgskim_core.read_dims_fast(preview), imgskim_core.read_dims_fast(image))
+        before = preview.stat()
+        self.assertEqual(json.loads(invoke_script(CLI, "--stats", "--json", **env).stdout)["total_runs"], 0)
+
+        pre = dict(meta, tool_name="view_image", tool_input={"path": str(image), "detail": "auto"})
+        out = json.loads(invoke_script(CODEX, payload=pre, **env).stdout)
+        self.assertEqual(out["hookSpecificOutput"]["updatedInput"], {"path": str(preview), "detail": "auto"})
+        self.assertEqual(before.st_mtime_ns, preview.stat().st_mtime_ns)
+        self.assertEqual(json.loads(invoke_script(CLI, "--stats", "--json", **env).stdout)["changed_runs"], 1)
+        self.assertEqual(image.read_bytes(), self.png_bytes)
+        self.assertEqual(self.local_png.read_bytes(), self.png_bytes)
+
+    def test_codex_generated_preview_ignores_explicit_detail_remote_and_unsafe_targets(self):
+        folder = Path.home() / ".codex/generated_images/session"
+        folder.mkdir(parents=True)
+        image = folder / "exec-123.png"
+        image.write_bytes(self.png_bytes)
+        link = folder / "exec-link.png"
+        link.symlink_to(self.local_png)
+        alias = self.cwd / "alias.png"
+        alias.symlink_to(image)
+        meta = {
+            "cwd": str(self.cwd),
+            "session_id": "session",
+            "tool_name": "view_image",
+            "tool_input": {"path": str(image)},
+        }
+        for change in (
+            {"session_id": "../session"},
+            {"session_id": ""},
+            {"cwd": str(Path.home()), "session_id": "other-session"},
+            {"cwd": str(self.root), "tool_input": {"path": str(alias)}},
+            {"tool_name": "image_genimagegen"},
+            {"tool_target_is_remote": True},
+            {"review_only": True},
+            {"tool_input": {"path": str(link)}},
+            {"tool_input": {"path": str(alias)}},
+            {"tool_input": {"path": str(image), "detail": "original"}},
+            {"tool_input": {"path": str(image), "detail": "high"}},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(invoke_script(CODEX, payload={**meta, **change}).stdout, "")
+        self.assertEqual(invoke_script(CODEX, payload=meta, IMGSKIM_BYPASS="1").stdout, "")
+        self.assertEqual(invoke_script(CODEX, payload=meta, IMGSKIM_BIN="/usr/bin/false").stdout, "")
+        self.assertFalse(self.cache_dir.exists())
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_codex_workspace_generation_uses_original_size_even_on_a_cache_miss(self):
+        folder = self.cwd / "generated_images"
+        folder.mkdir()
+        image = folder / "call_123.png"
+        image.write_bytes(self.png_bytes)
+        args = {"path": "generated_images/call_123.png"}
+        payload = {"cwd": str(self.cwd), "session_id": "current", "tool_name": "view_image", "tool_input": args}
+        out = json.loads(invoke_script(CODEX, payload=payload).stdout)
+        copy = Path(out["hookSpecificOutput"]["updatedInput"]["path"])
+        self.assertEqual(imgskim_core.read_dims_fast(copy), imgskim_core.read_dims_fast(image))
+        self.assertEqual(copy.read_bytes()[12:16], b"VP8L")
+        args["detail"] = "original"
+        self.assertEqual(invoke_script(CODEX, payload=payload).stdout, "")
+
+    def test_generated_preview_rejects_animated_invalid_and_linked_sources_before_encoding(self):
+        image = self.cwd / "gen.png"
+        with patch.object(imgskim_hook, "run_imgskim") as encode:
+            for raw in (
+                b"GIF89a" + bytes(64),
+                self.png_bytes[:33] + b"\0\0\0\x08acTL" + bytes(12) + self.png_bytes[33:],
+                self.png_bytes[:24] + b"\x10" + self.png_bytes[25:],
+                self.png_bytes[:33],
+                b"not a png",
+            ):
+                image.write_bytes(raw)
+                self.assertIsNone(imgskim_hook.generated_preview(image))
+            image.write_bytes(self.png_bytes)
+            os.link(image, self.cwd / "linked.png")
+            self.assertIsNone(imgskim_hook.generated_preview(image))
+            encode.assert_not_called()
+
+    def test_generated_png_never_replaced_by_jpeg(self):
+        jpeg = self.cwd / "opaque.jpg"
+        jpeg.write_bytes(b"\xff\xd8\xff" + bytes(60))
+        with patch.object(imgskim_hook, "run_imgskim", return_value={"path": str(jpeg), "mime": "image/webp"}):
+            self.assertIsNone(imgskim_hook.generated_preview(self.local_png))
+        with patch.object(imgskim_core, "find_cwebp", return_value=None):
+            self.assertIsNone(imgskim_hook.generated_preview(self.local_png))
+        self.assertFalse(self.cache_dir.exists())
+
+    @unittest.skipUnless(HAS_WEBP and shutil.which("dwebp"), "需要 cwebp 和 dwebp")
+    def test_generated_png_edit_preserves_rgba_and_does_not_reuse_lossy_preview(self):
+        # 以最近一次查看的图片继续编辑时，连完全透明区域的 RGB 都要保持不变。
+        row = bytes.fromhex("2157ff00 ff810078 991122ff") * 512
+        self.local_png.write_bytes(make_png(1536, 8, rows=[row] * 8, alpha=True))
+        regular = imgskim_core.slim_image(str(self.local_png), no_resize=True)
+        exact = imgskim_hook.generated_preview(self.local_png)
+        self.assertNotEqual(regular["path"], exact["path"])
+        self.assertEqual(exact["new_dims"], (1536, 8))
+        pixels = subprocess.check_output(["dwebp", exact["path"], "-quiet", "-pam", "-o", "-"], timeout=5)
+        self.assertEqual(pixels.partition(b"ENDHDR\n")[2], row * 8)
+        with patch.dict(os.environ, IMGSKIM_MAX_EDGE="100", IMGSKIM_QUALITY="5"):
+            self.assertEqual(imgskim_hook.generated_preview(self.local_png)["path"], exact["path"])
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_generated_png_repairs_truncated_and_lossy_cache_before_edit(self):
+        regular = imgskim_core.slim_image(str(self.local_png), no_resize=True)
+        preview = Path(imgskim_hook.generated_preview(self.local_png)["path"])
+        exact = preview.read_bytes()
+        lossy = Path(regular["path"]).read_bytes()
+        self.assertEqual(lossy[12:16], b"VP8 ")
+        for broken in (exact[:32], lossy):
+            with self.subTest(length=len(broken)):
+                preview.write_bytes(broken)
+                self.assertEqual(imgskim_core.read_dims_fast(preview), regular["orig_dims"])
+                result = imgskim_hook.generated_preview(self.local_png)
+                self.assertEqual(Path(result["path"]).read_bytes(), exact)
+        self.assertEqual(self.local_png.read_bytes(), self.png_bytes)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_generated_png_no_gain_does_not_fall_back_to_lossy_encoding(self):
+        calls = self.trace_cwebp()
+        rng = random.Random(1)
+        noise = make_png(192, 192, compression=9, rows=[rng.randbytes(192 * 3) for _ in range(192)])
+        self.local_png.write_bytes(noise)
+        self.assertIsNone(imgskim_hook.generated_preview(self.local_png))
+        (cmd,) = calls()
+        self.assertIn("-z", cmd)
+        self.assertIn("-exact", cmd)
+        self.assertNotIn("-resize", cmd)
+        self.assertEqual(self.local_png.read_bytes(), noise)
+        self.assertFalse(list(imgskim_common.cache_dir_path().glob("skim-*")))
+
     # --- Group 3: AGY shared rules, keyword boundary, preview != review ---
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_agy_generated_jpeg_edit_warms_only_the_output_and_reuses_it(self):
+        # 8×8 灰阶 JPEG，补齐至小图跳过阈值以上，避免测试依赖额外的 JPEG 编码器。
+        raw = base64.b64decode(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwc"
+            "KDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAA"
+            "AAAAAAAAAD/2gAIAQEAAD8AO//Z"
+        ).ljust(210000, b"\0")
+        folder = Path.home() / ".gemini/antigravity-cli/brain/root"
+        folder.mkdir(parents=True)
+        original = folder / "first_1797912345678.jpg"
+        edited = folder / "second_1797912345689.jpg"
+        original.write_bytes(raw)
+        edited.write_bytes(raw)
+        calls = self.trace_cwebp()
+        payload = {
+            "conversationId": "child",
+            "rootConversationId": "root",
+            "artifactDirectoryPath": "~/.gemini/antigravity-cli/brain/child",
+            "toolCall": {"name": "generate_image", "args": {"ImageName": "second", "ImagePaths": [str(original)]}},
+        }
+        self.assertEqual(json.loads(invoke_script(AGY, payload=payload).stdout), {"decision": "allow"})
+        post = dict(
+            payload, hookEventName="PostToolUse", result=f"Duration: 12s\nGenerated image is saved at {edited}."
+        )
+        self.assertEqual(json.loads(invoke_script(AGY, payload=post).stdout), {})
+        (preview,) = imgskim_common.cache_dir_path().glob("skim-*.webp")
+        read = {
+            "conversationId": "root",
+            "artifactDirectoryPath": str(folder),
+            "toolCall": {"name": "read_file", "args": {"Path": str(edited)}},
+        }
+        for _ in range(2):
+            out = json.loads(invoke_script(AGY, payload=read).stdout)
+            self.assertEqual(out["overwrite"], {"Path": str(preview), "ImageOptions": {"MediaResolution": "low"}})
+        (cmd,) = calls()
+        self.assertIn(str(edited), cmd)
+        self.assertEqual(original.read_bytes(), raw)
+        self.assertEqual(edited.read_bytes(), raw)
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_agy_generated_preview_uses_low_and_preserves_explicit_options(self):
+        folder = Path.home() / ".gemini/antigravity/brain/session"
+        folder.mkdir(parents=True)
+        image = folder / "art_1797912345678.png"
+        image.write_bytes(self.png_bytes)
+        meta = {"conversationId": "session", "artifactDirectoryPath": str(folder)}
+        args = {"AbsolutePath": str(image)}
+        payload = dict(meta, toolCall={"name": "view_file", "args": args})
+        result = json.loads(invoke_script(AGY, payload=payload, IMGSKIM_EXTRA_KEYWORDS="art").stdout)
+        self.assertEqual(result["overwrite"], {"ImageOptions": {"MediaResolution": "medium"}})
+        for level in ("high", "medium", "unknown"):
+            args["ImageOptions"] = {"MediaResolution": level, "CustomFlag": True}
+            self.assertEqual(json.loads(invoke_script(AGY, payload=payload).stdout), {"decision": "allow"})
+        self.assertFalse(self.cache_dir.exists())
+
+        # 旧版全局 Hook 可先写入 low。新 Hook 只覆盖路径，保留所有显式选项。
+        args["ImageOptions"]["MediaResolution"] = "low"
+        result = json.loads(invoke_script(AGY, payload=payload).stdout)
+        self.assertEqual(set(result["overwrite"]), {"AbsolutePath"})
+        preview = Path(result["overwrite"]["AbsolutePath"])
+        self.assertEqual(imgskim_core.detect_image_format(preview), "webp")
+        self.assertEqual(image.read_bytes(), self.png_bytes)
+
+    def test_agy_skips_unrelated_artifacts_and_keeps_resolution_fallback(self):
+        folder = Path.home() / ".gemini/antigravity-cli/brain/session"
+        uploads = folder / ".user_uploaded"
+        uploads.mkdir(parents=True)
+        image = folder / "art_1797912345678.png"
+        image.write_bytes(self.png_bytes)
+        link = folder / "link_1797912345678.png"
+        link.symlink_to(self.local_png)
+        meta = {"conversationId": "session", "artifactDirectoryPath": str(folder)}
+        args = {"Path": str(image)}
+        payload = dict(meta, toolCall={"name": "read_file", "args": args})
+        fallback = {"decision": "allow", "overwrite": {"ImageOptions": {"MediaResolution": "low"}}}
+        self.assertEqual(json.loads(invoke_script(AGY, payload=payload, IMGSKIM_BIN="/usr/bin/false").stdout), fallback)
+        self.assertEqual(
+            json.loads(invoke_script(AGY, payload=payload, IMGSKIM_BYPASS="1").stdout), {"decision": "allow"}
+        )
+        for target in (link, uploads / image.name, folder / "notes.png", self.cwd / image.name):
+            if target != link:
+                target.write_bytes(self.png_bytes)
+            args["Path"] = str(target)
+            self.assertEqual(json.loads(invoke_script(AGY, payload=payload).stdout), fallback)
+        self.assertFalse(self.cache_dir.exists())
+
     def test_keyword_boundary_across_cli_and_agy(self):
         self.assertFalse(imgskim_common.matches_keywords("/tmp/preview.png", imgskim_common.DEFAULT_DETAIL_KEYWORDS))
         self.assertFalse(
@@ -611,7 +872,7 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertFalse(result[0]["changed"])
         self.assertEqual(json.loads(config.read_text()), data)
         removed = imgskim_setup.uninstall_agent_hooks("codex")
-        self.assertEqual(removed[0]["removed"], 2)
+        self.assertEqual(removed[0]["removed"], 3)
         remaining = json.loads(config.read_text())["hooks"]
         self.assertEqual(remaining["PreToolUse"][0]["hooks"], user_hooks)
         self.assertEqual(remaining["PreToolUse"][1:], groups[2:])

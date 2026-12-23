@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Codex PreToolUse Hook：拦截 view_image，将 cwd 内的本地大图替换为轻量 WebP 临时副本。"""
+"""Codex Hook：预热内置生图预览，仅在 view_image 时改写读图路径。"""
 
 import json
 import os
@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_limits  # noqa: E402
-from imgskim_hook import run_imgskim  # noqa: E402
+from imgskim_hook import generated_preview, run_imgskim  # noqa: E402
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -44,6 +44,69 @@ def _is_within_cwd(cwd_real, target_real):
         return False
 
 
+def _generated_root():
+    home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
+    return Path(home) / "generated_images"
+
+
+def _generated_dirs(payload, cwd):
+    """仅信任宿主给出的会话编号，不能从工具参数或输出文本推断目录。"""
+    session = payload.get("session_id")
+    if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", session):
+        return ()
+    return (_generated_root() / session, Path(cwd) / "generated_images")
+
+
+def _warm_generated(payload, cwd):
+    call_id = payload.get("tool_use_id")
+    response = payload.get("tool_response")
+    if (
+        payload.get("tool_name") != "image_genimagegen"
+        or not isinstance(call_id, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-]+", call_id)
+        or not isinstance(response, list)
+        or not any(isinstance(item, dict) and item.get("type") == "input_image" for item in response)
+    ):
+        return
+    for folder in _generated_dirs(payload, cwd):
+        path = folder / f"{call_id}.png"
+        # 同一调用只处理实际落盘的那一张，绝不读取编辑参考图，也不替换内联结果。
+        if any(
+            isinstance(item, dict)
+            and item.get("type") == "input_text"
+            and isinstance(item.get("text"), str)
+            and str(path) in item["text"]
+            for item in response
+        ):
+            generated_preview(path, warm=True)
+            return
+
+
+def _workspace_preview(cwd, resolved):
+    cwd_real = os.path.realpath(cwd)
+    target_real = os.path.realpath(resolved)
+    if not _is_within_cwd(cwd_real, target_real):
+        debug_log("codex_skip_outside_cwd", path=resolved)
+        return None
+    # 从用户主目录启动时，其他会话的生图及其别名也可能位于 cwd 内。
+    # 这些路径不能落入普通图片的有损压缩流程。
+    if _generated_root() in Path(target_real).parents:
+        return None
+    try:
+        st = os.stat(target_real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    ext = os.path.splitext(target_real)[1].lower()
+    if ext not in MIME_BY_EXT or bypass(resolved, real_path=target_real):
+        return None
+
+    # 原路径只参与规则匹配，避免转码时重新跟随已切换的截图软链接。
+    _, max_edge, quality = image_limits(resolved, real_path=target_real)
+    return run_imgskim(target_real, max_edge=max_edge, quality=quality)
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -66,6 +129,17 @@ def main():
         debug_log("codex_skip_review_only")
         return
 
+    # 必须能明确判定有效 cwd，无法判定时让原工具自行授权。
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd or not os.path.isdir(cwd):
+        debug_log("codex_skip_no_cwd")
+        return
+
+    if payload.get("hook_event_name") == "PostToolUse":
+        _warm_generated(payload, cwd)
+        return
+    if payload.get("tool_name", "view_image") != "view_image":
+        return
     img_path = tool_input.get("path")
     if not isinstance(img_path, str) or not img_path.strip() or "\0" in img_path:
         return
@@ -73,37 +147,18 @@ def main():
         debug_log("codex_skip_remote")
         return
 
-    # 必须能明确判定有效 cwd，无法判定时让原工具自行授权。
-    cwd = payload.get("cwd")
-    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd or not os.path.isdir(cwd):
-        debug_log("codex_skip_no_cwd")
-        return
-
-    cwd_real = os.path.realpath(cwd)
     resolved = img_path if os.path.isabs(img_path) else os.path.join(cwd, img_path)
-    target_real = os.path.realpath(resolved)
-
-    # 拒绝越界路径或软链接逃逸到 cwd 之外的目标，交给原工具自行授权。
-    if not _is_within_cwd(cwd_real, target_real):
-        debug_log("codex_skip_outside_cwd", path=img_path)
-        return
-
-    try:
-        st = os.stat(target_real)
-    except OSError:
-        return
-    if not stat.S_ISREG(st.st_mode):
-        return
-
-    ext = os.path.splitext(target_real)[1].lower()
-    if ext not in MIME_BY_EXT:
-        return
-    if bypass(resolved, real_path=target_real):
-        return
-
-    # 原路径只参与规则匹配，避免转码时重新跟随已切换的截图软链接。
-    _, max_edge, quality = image_limits(resolved, real_path=target_real)
-    res = run_imgskim(target_real, max_edge=max_edge, quality=quality)
+    path = Path(resolved)
+    if (
+        payload.get("tool_name") == "view_image"
+        and path.parent in _generated_dirs(payload, cwd)
+        and re.fullmatch(r"[a-zA-Z0-9_-]+\.png", path.name)
+    ):
+        if tool_input.get("detail") not in (None, "auto", "low"):
+            return
+        res = generated_preview(path)
+    else:
+        res = _workspace_preview(cwd, resolved)
     if not res:
         return
 

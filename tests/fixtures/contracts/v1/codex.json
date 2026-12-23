@@ -2,8 +2,63 @@
   "schema_version": "1.0",
   "agent": "codex",
   "hook": "hooks/codex/shrink_view_image.py",
-  "source": "Codex CLI PreToolUse hook protocol (view_image)",
+  "source": "Codex CLI PreToolUse (view_image) and PostToolUse (image_gen.imagegen)",
   "cases": [
+    {
+      "name": "generated_png_warms_preview_without_replacing_result",
+      "requires_webp": true,
+      "input": {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "image_genimagegen",
+        "tool_use_id": "exec-123",
+        "session_id": "session-1",
+        "cwd": "{{CWD}}",
+        "tool_input": {"prompt": "测试", "referenced_image_paths": ["{{LOCAL_PNG_ABS}}"]},
+        "tool_response": [
+          {"type": "input_image", "image_url": "data:image/png;base64,..."},
+          {"type": "input_text", "text": "Generated images are saved to {{CODEX_DIR}} as {{CODEX_DIR}}/exec-123.png by default."}
+        ]
+      },
+      "expect_empty": true,
+      "expect_preview_for": "{{CODEX_DIR}}/exec-123.png"
+    },
+    {
+      "name": "generated_png_preview_in_current_session",
+      "requires_webp": true,
+      "input": {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "view_image",
+        "session_id": "session-1",
+        "cwd": "{{CWD}}",
+        "tool_input": {"path": "{{CODEX_DIR}}/exec-123.png", "detail": "auto"}
+      },
+      "expect_event": "PreToolUse",
+      "expect_decision": "allow",
+      "expect_updated_input_has_path": true,
+      "expect_preview_for": "{{CODEX_DIR}}/exec-123.png"
+    },
+    {
+      "name": "generated_png_in_different_session_ignored",
+      "input": {
+        "session_id": "session-2",
+        "cwd": "{{CWD}}",
+        "tool_input": {"path": "{{CODEX_DIR}}/exec-123.png"}
+      },
+      "expect_empty": true
+    },
+    {
+      "name": "malformed_generation_result_ignored",
+      "input": {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "image_genimagegen",
+        "tool_use_id": "exec-123",
+        "session_id": "session-1",
+        "cwd": "{{CWD}}",
+        "tool_input": {"prompt": "测试"},
+        "tool_response": "failed"
+      },
+      "expect_empty": true
+    },
     {
       "name": "remote_https_ignored",
       "input": {
