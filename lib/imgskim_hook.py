@@ -18,7 +18,15 @@ from imgskim_common import (
     image_limits,
     record_stats,
 )
-from imgskim_core import candidate_dimensions, detect_image_format, read_dims, slim_image, source_version
+from imgskim_core import (
+    candidate_dimensions,
+    detect_image_format,
+    find_sips,
+    read_dims,
+    sips_confirms_opaque,
+    slim_image,
+    source_version,
+)
 from imgskim_metadata import preservation_reason
 
 # 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
@@ -65,6 +73,11 @@ def _run_external_imgskim(path, options, *, cache_root, deadline, edge):
                 candidate = Path(result["path"])
                 if candidate.is_symlink():
                     return None
+                # 可以解码 JPEG 并不能证明原图没有透明通道。
+                if fmt == "image/jpeg" and detect_image_format(path) != "jpeg":
+                    sips = find_sips()
+                    if not sips or not sips_confirms_opaque(sips, path, deadline):
+                        return None
                 size = read_dims(path, deadline)
                 dims = candidate_dimensions(candidate, fmt.split("/")[1], size, edge, deadline)
                 if not dims or source_version(os.stat(path)) != before:
@@ -161,11 +174,8 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None,
 
     max_edge = None
     quality = None
-    min_bytes = 200000
     if source_path:
         _, max_edge, quality = image_limits(source_path)
-    else:
-        min_bytes = 100000
 
     # 原始字节只写入本次临时目录。外部 CLI 及单独落盘的 MCP 图片不持久化中间副本。
     reuse_cache = reuse_cache and not os.environ.get("IMGSKIM_BIN")
@@ -178,7 +188,8 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None,
                     source.name,
                     max_edge=max_edge,
                     quality=quality,
-                    min_bytes=min_bytes,
+                    # MCP 已按 Base64 长度筛选，不能再叠加固定的二进制门槛。
+                    min_bytes=200000 if source_path else 0,
                     no_resize=no_resize,
                     cache_root=None if reuse_cache else work,
                     content_digest=hashlib.sha256(raw).digest() if reuse_cache else None,

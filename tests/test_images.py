@@ -3,10 +3,12 @@
 import base64
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +22,7 @@ from test_contracts import (
     b64,
     imgskim_common,
     imgskim_core,
+    imgskim_hook,
     invoke_script,
     make_png,
 )
@@ -214,20 +217,24 @@ CORNERS = base64.b64decode(
 )
 
 
+def exif_directory(orientation):
+    order = ">" if orientation % 2 else "<"
+    tiff = (b"MM" if order == ">" else b"II") + struct.pack(order + "HIHHHIH2xI", 42, 8, 1, 274, 3, 1, orientation, 0)
+    return tiff if orientation else tiff[:13]
+
+
 def oriented_jpeg(orientation):
     # 注释段使小尺寸样本也能经过 Read 和 computer 的压缩判断。
     padding = (b"\xff\xfe\xea\x62" + bytes(60000)) * 4
     segment = b""
     if orientation is not None:
-        order = ">" if orientation % 2 else "<"
-        tiff = (b"MM" if order == ">" else b"II") + struct.pack(
-            order + "HIHHHIH2xI", 42, 8, 1, 274, 3, 1, orientation, 0
-        )
-        if not orientation:
-            tiff = tiff[:13]
-        data = b"Exif\0\0" + tiff
+        data = b"Exif\0\0" + exif_directory(orientation)
         segment = b"\xff\xe1" + struct.pack(">H", len(data) + 2) + data
     return CORNERS[:2] + segment + padding + CORNERS[2:]
+
+
+def png_chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
 def two_page_tiff():
@@ -263,6 +270,109 @@ ANIMATIONS = {
 
 
 class PreservationTests(IsolatedCase):
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp 合成透明 WebP 并解码 JPEG")
+    def test_external_jpeg_requires_confirmed_opacity_without_sips(self):
+        # 与 JPEG 候选同尺寸，首像素透明，保留足够的像素差异以满足体积门槛。
+        rng = random.Random(17)
+        rows = [rng.randbytes(32 * 3) for _ in range(16)]
+        png = make_png(32, 16, rows=rows)
+        alpha = png_chunk(b"tRNS", struct.pack(">HHH", *rows[0][:3]))
+        self.local_png.write_bytes(png[:33] + alpha + png[33:])
+        webp = self.cwd / "alpha.webp"
+        subprocess.run([imgskim_core.find_cwebp(), "-quiet", "-lossless", self.local_png, "-o", webp], check=True)
+        self.assertGreater(webp.stat().st_size * 0.95, len(CORNERS))
+        self.assertLess(webp.stat().st_size, 100000)
+
+        candidate = self.cwd / "copy.jpg"
+        candidate.write_bytes(CORNERS)
+        result = {"changed": True, "path": str(candidate), "mime": "image/jpeg"}
+        external = self.root / "external"
+        external.write_text(f"#!{sys.executable}\nprint({json.dumps(result)!r})\n")
+        external.chmod(0o700)
+        os.environ.update(IMGSKIM_BIN=str(external), IMGSKIM_STATS="1")
+        with (
+            patch.object(imgskim_hook, "find_sips", return_value=None),
+            patch.object(imgskim_core, "find_sips", return_value=None),
+        ):
+            self.assertIsNone(imgskim_hook.shrink_bytes(webp.read_bytes(), "image/webp", no_resize=True))
+            self.assertIsNone(imgskim_hook.shrink_bytes(png, "image/png"))
+            self.assertEqual(imgskim_common.read_stats()["saved_bytes"], 0)
+            # 同一副本可以正常解码，JPEG 原图不需要再探测透明度。
+            data, _ = imgskim_hook.shrink_bytes(oriented_jpeg(None), "image/jpeg")
+            self.assertEqual(data, CORNERS)
+
+    def test_orientation_in_png_webp_and_tiff(self):
+        # 单帧无损 WebP，EXIF 块紧跟图像数据。覆盖原始 TIFF 和带 Exif 前缀的两种写法。
+        frame = base64.b64decode("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA")[12:]
+        header = b"VP8X" + struct.pack("<I", 10) + b"\x08" + bytes(9)
+        for value in range(10):
+            tiff = exif_directory(value)
+            exif = (b"Exif\0\0" if value % 2 else b"") + tiff
+            body = b"WEBP" + header + frame + b"EXIF" + struct.pack("<I", len(exif)) + exif + bytes(len(exif) % 2)
+            png = self.png_bytes[:33] + png_chunk(b"eXIf", tiff) + self.png_bytes[33:]
+            webp = b"RIFF" + struct.pack("<I", len(body)) + body
+            for fmt, raw in (("tiff", tiff), ("webp", webp), ("png", png)):
+                with self.subTest(fmt=fmt, orientation=value):
+                    path = self.cwd / ("sample." + fmt)
+                    path.write_bytes(raw)
+                    result = imgskim_core.preservation_reason(path, fmt)
+                    if value == 1:
+                        self.assertIsNone(result)
+                    elif not value:
+                        self.assertIsNotNone(result)
+                    else:
+                        self.assertEqual(result, "exif_orientation")
+            if value == 6:
+                self.assert_preserved_by_hooks(png, "png", "image/png")
+        # VP8X 声明了 EXIF，但对应块缺失时也不能确认方向。
+        body = b"WEBP" + header + frame
+        path = self.cwd / "missing.webp"
+        path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+        self.assertEqual(imgskim_core.slim_image(str(path))["reason"], "exif_orientation")
+
+    @unittest.skipUnless(imgskim_core.find_sips(), "需要 macOS sips")
+    def test_sips_only_converts_confirmed_opaque_images_to_jpeg(self):
+        raw = self.png_bytes
+        # 真彩 PNG 用 tRNS 指定透明色，不含独立 alpha 通道。
+        transparent = raw[:33] + png_chunk(b"tRNS", struct.pack(">HHH", 16, 128, 240)) + raw[33:]
+        self.local_png.write_bytes(transparent)
+        with patch.object(imgskim_core, "find_cwebp", return_value=None):
+            for preview in (True, False):
+                info = imgskim_core.slim_image(str(self.local_png), dry_run=preview)
+                self.assertEqual(info.get("reason"), "transparency")
+                self.assertEqual(info["path"], str(self.local_png))
+            self.assertFalse(self.cache_dir.exists())
+            self.local_png.write_bytes(raw)
+            opaque = imgskim_core.slim_image(str(self.local_png))
+            self.assertEqual(opaque["mime"], "image/jpeg")
+            with patch("subprocess.check_output", side_effect=OSError):
+                self.assertEqual(imgskim_core.slim_image(str(self.local_png))["reason"], "transparency")
+
+        # 外部 CLI 即使提供了能解码、满足尺寸和体积要求的 JPEG，也不能覆盖透明图。
+        external = self.root / "legacy"
+        external.write_text(f"#!{sys.executable}\nprint({json.dumps(opaque)!r})\n")
+        external.chmod(0o700)
+        os.environ["IMGSKIM_BIN"] = str(external)
+        self.assertIsNotNone(imgskim_hook.run_imgskim(str(self.local_png)))
+        self.local_png.write_bytes(transparent)
+        self.assertIsNone(imgskim_hook.run_imgskim(str(self.local_png)))
+
+    def test_detected_format_controls_skips_and_encoder_selection(self):
+        path = self.cwd / "photo.jpg"
+        path.write_bytes(make_png(320, 160))
+        if HAS_WEBP:
+            self.assertTrue(imgskim_core.slim_image(str(path))["changed"])
+        self.local_png.write_bytes(CORNERS)
+        info = imgskim_core.slim_image(str(self.local_png))
+        self.assertEqual((info["reason"], info["mime"]), ("already_small", "image/jpeg"))
+        self.local_png.write_bytes(base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
+        with (
+            patch.object(imgskim_core, "find_sips", return_value=None),
+            patch.object(imgskim_core, "find_cwebp", return_value="cwebp"),
+            patch.object(imgskim_core, "find_ffmpeg", return_value="ffmpeg"),
+        ):
+            self.assertEqual(imgskim_core.slim_image(str(self.local_png), dry_run=True)["encoder"], "ffmpeg")
+
     def assert_preserved_by_hooks(self, raw, suffix, mime):
         path = self.cwd / ("sample." + suffix)
         path.write_bytes(raw)

@@ -114,7 +114,7 @@ imgskim --doctor codex --home-dir ./sandbox
 | 编码器 | 输出格式 | 直接支持的输入格式 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `cwebp`（推荐） | `.webp` | PNG、JPEG、WebP、TIFF（取决于构建） | 可通过 `brew install webp` 或 `apt install webp` 安装。若构建不支持 TIFF，macOS 会先用 `sips` 解码。 |
-| `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | macOS 缺 `cwebp` 时的自动回退，也用于预解码 HEIC/GIF/BMP。 |
+| `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | 缺 `cwebp` 时仅将确认不含透明通道的图片转为 JPEG。有透明通道或探测失败时保留原图（`transparency`）。 |
 | `ffmpeg`（Linux/macOS 回退） | `.webp` | PNG、JPEG、WebP、GIF、BMP、TIFF | 先校验图片头魔数，再以 `-nostdin -protocol_whitelist file` 和显式图片解复用器调用，仅允许本地图片输入。 |
 
 > **Linux 说明**　Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP，具备 WebP 编码能力的 `ffmpeg` 可补充处理 GIF/BMP/TIFF。HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
@@ -150,7 +150,7 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 
 候选均未达标时，CLI 返回原路径、原始尺寸和字节数，JSON 中为 `changed=false`、`reason=no_gain`。即使指定 `--output-dir` 也不会输出副本，此时原图长边可能超过目标值。Hook 保留原路径或内联图片，MCP 的 `offload` 模式仍会保存原图。
 
-JPEG 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_orientation`），无标记或方向 1 可正常转码。GIF、PNG、WebP 和 TIFF 只转码可确认的静态单页图，遇到多帧 GIF、APNG、动画 WebP、多页 TIFF 或控制信息不完整时保留原图（`animated` 或 `invalid_animation`）。这些检查先于缓存复用。`--no-resize` 和 MCP computer 保持像素尺寸和画面朝向，不保证逐像素无损，也无法控制宿主后续如何显示图片。
+对支持的扩展名，按文件头识别的格式选择编码器和判断是否跳过小图。JPEG、PNG、WebP 和 TIFF 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_orientation`），无标记或方向 1 可正常转码。遇到多帧 GIF、APNG、动画 WebP、多页 TIFF 或控制信息不完整时保留原图（`animated` 或 `invalid_animation`）。这些检查先于缓存复用。`--no-resize` 和 MCP computer 保持像素尺寸和画面朝向，不保证逐像素无损，也无法控制宿主后续如何显示图片。
 
 ### PNG 自适应 WebP 无损回退
 
@@ -180,7 +180,8 @@ JPEG 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_ori
 | `IMGSKIM_EXTRA_KEYWORDS` | *(空)* | 逗号分隔的额外细节关键词（同时作用于细节档与 AGY `medium`） |
 | `IMGSKIM_BYPASS` | `0` | 设为 `1` 时临时旁路 CLI 与 Hook 压缩 |
 | `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时将每张 MCP 图片落盘到私有文件（`0600`） |
-| `IMGSKIM_MCP_MIN_B64` | `180000` | 单图 Base64 字符数达到下限即参与压缩判断，不影响落盘 |
+| `IMGSKIM_MCP_MIN_B64` | `180000` | 单图 Base64 字符数达到下限即参与压缩判断，JPEG 和 WebP 不再另设字节下限。仍须节省至少 5%，不影响落盘 |
+| `IMGSKIM_MCP_LEGACY_OUTPUT` | `0` | 旧版 Claude Code（如 2.1.120）可设为 `1`，让 MCP Hook 只返回 [`updatedMCPToolOutput`](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)。不改变 Read |
 | `IMGSKIM_MCP_CONCURRENCY` | `4` | MCP 多图有界并发数（`1..8`） |
 | `IMGSKIM_FULLPAGE_ACTION` | `block` | 设为 `warn` 时对内联 `fullPage` 仅提醒不拦截 |
 | `IMGSKIM_BIN` | *(进程内复用)* | 显式指定外部 `imgskim` 可执行文件以覆盖默认进程内复用 |
@@ -190,7 +191,11 @@ JPEG 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_ori
 
 统计只在开启后本地累计，更新与重置使用同一把锁。仅接受完整、有效的原有聚合格式。遇到同名异构文件、链接或不安全目录时保留原文件、提示冲突，可改用独立私有目录。`--stats` 和 `--reset-stats` 发生冲突时返回非零状态。统计不保存路径、图片或云端费用。调试默认关闭，仅向 stderr 写事件、原因、路径短摘要等，不打印文件名、URI 或异常 MIME 内容。
 
-MCP `shrink` 保留异常图片块。`offload` 逐张保存，旁路、低于下限或没有合格副本时保存原始响应字节，未知 MIME 使用 `.bin`。缺少数据、Base64 无效或落盘失败时只返回错误文字。其他图文块保持原顺序。
+MCP 原生图片无论直接放在列表中，还是放在对象的 `content` 中，都会按原顺序保留同批的 `audio`、`resource` 和 `resource_link`。混合响应中出现未知块类型时，`shrink` 放弃整批改写，`offload` 将未知块替换为文字提示并继续逐张保存。
+
+`shrink` 保留异常图片块。`offload` 在旁路、低于下限或没有合格副本时保存原始响应字节，未知 MIME 使用 `.bin`。缺少数据、Base64 无效或落盘失败时只返回错误文字。
+
+指定 `IMGSKIM_BIN` 时，Hook 仍需在本机解码验证副本。请确保 Hook 能找到 `cwebp`、`ffmpeg`、`sips` 或仅适用于 WebP 的 `dwebp`。缺少解码器时保留原图，可用 `--doctor` 检查，或开启 `IMGSKIM_DEBUG=1` 查看 `decoder_unavailable`。对非 JPEG 原图，只有 `sips` 能确认原图没有透明通道时才接受外部程序返回的 JPEG。没有 `sips` 时保留原图。
 
 ### 旧环境变量迁移（保持向后兼容）
 

@@ -33,7 +33,7 @@ READ = ROOT / "hooks/claude/shrink_read_image.py"
 CODEX = ROOT / "hooks/codex/shrink_view_image.py"
 AGY = ROOT / "hooks/agy/image_guard.py"
 GUARD = ROOT / "hooks/shared/guard_fullpage.py"
-FIXTURES = ROOT / "tests/fixtures/contracts/v1"
+FIXTURES = ROOT / "tests/fixtures/contracts"
 HAS_WEBP = bool(imgskim_core.find_cwebp())
 
 
@@ -96,24 +96,29 @@ class IsolatedCase(unittest.TestCase):
 
 class ContractAndRegressionTests(IsolatedCase):
     # --- Group 1: Versioned 3-agent contract fixtures ---
-    def test_contract_fixtures_v1(self):
+    def test_contract_fixtures(self):
         placeholders = {
             "{{CWD}}": str(self.cwd),
             "{{LOCAL_PNG}}": "screen.png",
             "{{LOCAL_PNG_ABS}}": str(self.local_png),
             "{{PNG_B64}}": b64(self.png_bytes),
         }
-        for fixture_path in sorted(FIXTURES.glob("*.json")):
+        fixtures = sorted(FIXTURES.glob("v*/*.json"))
+        self.assertTrue(fixtures, "未找到版本化 Hook 契约样例")
+        for fixture_path in fixtures:
             spec = json.loads(fixture_path.read_text(encoding="utf-8"))
-            self.assertEqual(spec["schema_version"], "1.0")
+            version = fixture_path.parent.name
+            self.assertRegex(version, r"^v[1-9]\d*$")
+            self.assertEqual(spec["schema_version"], version[1:] + ".0", str(fixture_path))
             self.assertTrue(spec["source"])
+            self.assertTrue(spec["cases"])
             hook_script = ROOT / spec["hook"]
             self.assertTrue(hook_script.is_file())
 
             for case in spec["cases"]:
                 if case.get("requires_webp") and not HAS_WEBP:
                     continue
-                with self.subTest(fixture=fixture_path.name, case=case["name"]):
+                with self.subTest(fixture=str(fixture_path.relative_to(FIXTURES)), case=case["name"]):
                     payload = substitute_placeholders(case["input"], placeholders)
                     extra_env = case.get("env") or {}
                     proc = invoke_script(hook_script, payload=payload, **extra_env)
@@ -122,6 +127,26 @@ class ContractAndRegressionTests(IsolatedCase):
 
                     if case.get("expect_empty"):
                         self.assertEqual(out, {})
+                        continue
+                    if spec["agent"] == "agy":
+                        expected = {"decision"} if case.get("expect_no_overwrite") else {"decision", "overwrite"}
+                        self.assertEqual(set(out), expected)
+                        if "overwrite" in out:
+                            self.assertEqual(set(out["overwrite"]), {"ImageOptions"})
+                    else:
+                        self.assertEqual(set(out), {"hookSpecificOutput"})
+                    result_key = case.get("expect_output_key", "updatedToolOutput")
+                    if spec["agent"] in ("claude_read", "claude_mcp"):
+                        self.assertEqual(set(output), {"hookEventName", result_key})
+                        self.assertEqual(output["hookEventName"], "PostToolUse")
+                    if spec["agent"] == "shared_fullpage_guard":
+                        keys = (
+                            {"additionalContext"}
+                            if case.get("expect_additional_context")
+                            else {"permissionDecision", "permissionDecisionReason"}
+                        )
+                        self.assertEqual(set(output), {"hookEventName", *keys})
+                        self.assertEqual(output["hookEventName"], "PreToolUse")
                     if "expect_event" in case:
                         self.assertEqual(output["hookEventName"], case["expect_event"])
                     if "expect_decision" in case:
@@ -147,9 +172,13 @@ class ContractAndRegressionTests(IsolatedCase):
                             self.assertIs(type(dimensions[key]), int)
                             self.assertEqual(dimensions[key], expected)
                     if "expect_first_type" in case:
-                        self.assertEqual(output["updatedToolOutput"][0]["type"], case["expect_first_type"])
+                        response = output[result_key]
+                        self.assertEqual(response[0]["type"], case["expect_first_type"])
+                        if "expect_first_media_type" in case:
+                            self.assertEqual(response[0]["mimeType"], case["expect_first_media_type"])
+                        self.assertEqual(response[1:], payload["tool_response"][1:])
                     if "expect_is_dict_response" in case:
-                        response = output["updatedToolOutput"]
+                        response = output[result_key]
                         original = payload["tool_response"]
                         if case["expect_is_dict_response"]:
                             self.assertIsInstance(response, dict)
@@ -1049,6 +1078,22 @@ class ContractAndRegressionTests(IsolatedCase):
         self.assertEqual((stats["total_runs"], stats["changed_runs"], stats["saved_bytes"]), (4, 0, 0))
         self.assertEqual(stats["by_encoder"], {})
 
+    def test_external_copy_without_decoder_keeps_original_and_reports_why(self):
+        copy = self.root / "copy.png"
+        copy.write_bytes(make_png(1280, 144, compression=9))
+        result = {"changed": True, "path": str(copy), "mime": "image/png"}
+        os.environ.update(IMGSKIM_BIN="external", IMGSKIM_DEBUG="1", IMGSKIM_STATS="1")
+        with (
+            patch.object(imgskim_core, "find_executable", return_value=None),
+            patch("subprocess.check_output", return_value=json.dumps(result)),
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+        ):
+            self.assertIsNone(imgskim_hook.run_imgskim(str(self.local_png)))
+            self.assertIn("decoder_unavailable", log.getvalue())
+            self.assertNotIn(str(self.root), log.getvalue())
+            self.assertTrue(any("IMGSKIM_BIN" in warning for warning in imgskim_core.run_doctor()["warnings"]))
+        self.assertEqual(imgskim_common.read_stats()["saved_bytes"], 0)
+
     def test_external_stats_exclude_rejected_read_and_private_encoder_path(self):
         copy = self.root / "copy.png"
         copy.write_bytes(make_png(1280, 144, compression=9))
@@ -1064,8 +1109,14 @@ class ContractAndRegressionTests(IsolatedCase):
         # Read 需要尺寸才能改写响应，Codex 只需要合格副本的路径。
         self.assertFalse(invoke_script(READ, payload=read).stdout)
         codex = {"cwd": str(self.cwd), "tool_input": {"path": self.local_png.name}}
-        self.assertIn(str(copy), invoke_script(CODEX, payload=codex).stdout)
+        proc = invoke_script(CODEX, payload=codex, IMGSKIM_DEBUG="1")
         stats = imgskim_common.read_stats()
+        if not (HAS_WEBP or imgskim_core.find_sips() or imgskim_core.find_ffmpeg()):
+            self.assertFalse(proc.stdout)
+            self.assertIn("decoder_unavailable", proc.stderr)
+            self.assertEqual((stats["changed_runs"], stats["saved_bytes"]), (0, 0))
+            return
+        self.assertIn(str(copy), proc.stdout)
         self.assertEqual((stats["total_runs"], stats["changed_runs"]), (2, 1))
         self.assertEqual(stats["by_encoder"], {"external": 1})
         self.assertEqual(stats["saved_bytes"], len(self.png_bytes) - copy.stat().st_size)
@@ -1290,7 +1341,7 @@ class ContractAndRegressionTests(IsolatedCase):
         seed = json.loads(invoke_script(CLI, self.local_png, "--json").stdout)
         self.local_png.write_bytes(Path(seed["path"]).read_bytes())
         read_calls = self.trace_cwebp()
-        result = json.loads(invoke_script(CLI, self.local_png, "--json", TEST_BYTES="1000").stdout)
+        result = json.loads(invoke_script(CLI, self.local_png, "--min-bytes", "0", "--json", TEST_BYTES="1000").stdout)
         self.assertEqual(result["reason"], "no_gain")
         self.assertEqual(len(read_calls()), 1)
 

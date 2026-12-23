@@ -15,6 +15,7 @@ from pathlib import Path
 
 from imgskim_common import (
     ENCODE_SECONDS,
+    EXT_BY_MIME,
     LEGACY_ENV_MAP,
     MAX_EDGE_RANGE,
     MIME_BY_EXT,
@@ -37,8 +38,7 @@ from imgskim_common import (
 )
 from imgskim_metadata import preservation_reason
 
-VERSION = "0.1.2"
-CWEBP_DIRECT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
+VERSION = "0.1.3"
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
     "jpeg": "mjpeg",
@@ -79,10 +79,10 @@ def _cwebp_has_tiff(executable):
     return not marker or b"TIFF" in formats
 
 
-def _cwebp_direct(executable, ext):
-    if ext in (".tif", ".tiff"):
+def _cwebp_direct(executable, img_format):
+    if img_format == "tiff":
         return _cwebp_has_tiff(executable)
-    return ext in CWEBP_DIRECT_EXTS
+    return img_format in ("png", "jpeg", "webp")
 
 
 def find_sips():
@@ -309,12 +309,12 @@ def encode(encoder, source, target, size, max_edge, quality, deadline, *, img_fo
     return dims
 
 
-def _select_encoder(ext, img_format):
+def _select_encoder(img_format):
     """根据当前平台可用编码器与图片格式选择最优编码器。"""
     sips = find_sips()
     cwebp = find_cwebp()
     ffmpeg = find_ffmpeg()
-    if cwebp and (sips or _cwebp_direct(cwebp, ext)):
+    if cwebp and (sips or _cwebp_direct(cwebp, img_format)):
         return ("cwebp", cwebp), None
     if sips:
         return ("sips", sips), None
@@ -326,6 +326,20 @@ def _select_encoder(ext, img_format):
         # 存在 cwebp 但缺少 sips/ffmpeg 处理非直出格式（如 Linux 下的 GIF/BMP/HEIC）
         return None, "unsupported_format"
     return None, "no_encoder"
+
+
+def sips_confirms_opaque(sips, path, deadline):
+    """只有确认没有透明通道才允许转 JPEG，探测失败时保留原图。"""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    try:
+        output = subprocess.check_output(
+            [sips, "-g", "hasAlpha", path], text=True, stderr=subprocess.DEVNULL, timeout=min(5, remaining)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return output.strip().rsplit("\n", 1)[-1].strip() == "hasAlpha: no"
 
 
 def _prepare_output_dir(output_dir):
@@ -447,6 +461,7 @@ def _decodable(path, fmt, deadline):
             # 仅安装了 cwebp 时，让它读完像素，丢弃输出。
             run_encoder([cwebp, "-quiet", "-resize", "1", "1", path], deadline)
         else:
+            debug_log("decoder_unavailable", format=fmt)
             return False
     except (OSError, subprocess.CalledProcessError):
         return False
@@ -544,19 +559,23 @@ def slim_image(
     img_format = detect_image_format(real_in)
     if img_format is None:
         return unchanged("invalid_image")
+    if img_format != "heif" or ext != ".heic":
+        mime = f"image/{img_format}"
     size = read_dims(real_in, deadline)
     original = {"orig_bytes": st.st_size, "new_bytes": st.st_size, "orig_dims": size, "new_dims": size}
 
     if reason := preservation_reason(real_in, img_format):
         return unchanged(reason)
 
-    if st.st_size <= min_bytes and ext in (".webp", ".jpg", ".jpeg"):
+    if st.st_size <= min_bytes and img_format in ("webp", "jpeg"):
         if no_resize or (all(size) and max(size) <= max_edge):
             return unchanged("already_small")
 
-    encoder, err_reason = _select_encoder(ext, img_format)
+    encoder, err_reason = _select_encoder(img_format)
     if not encoder:
         return unchanged(err_reason)
+    if encoder[0] == "sips" and img_format != "jpeg" and not sips_confirms_opaque(encoder[1], real_in, deadline):
+        return unchanged("transparency")
 
     out_ext = ".jpg" if encoder[0] == "sips" else ".webp"
 
@@ -592,7 +611,7 @@ def slim_image(
         except OSError:
             return False
 
-    key = (ext if inline else real_in, content_digest, max_edge, quality, no_resize, encoder, out_ext)
+    key = (EXT_BY_MIME[mime] if inline else real_in, content_digest, max_edge, quality, no_resize, encoder, out_ext)
     digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
 
@@ -624,7 +643,7 @@ def slim_image(
         if work_dir is not None:
             with work_dir as work:
                 source = real_in
-                if encoder[0] == "cwebp" and not _cwebp_direct(encoder[1], ext):
+                if encoder[0] == "cwebp" and not _cwebp_direct(encoder[1], img_format):
                     source = Path(work) / "source.png"
                     run_encoder([sips, "-s", "format", "png", real_in, "--out", os.fspath(source)], deadline)
                     size = read_dims_fast(source)
@@ -791,7 +810,9 @@ def run_doctor(repo_root=None):
         "cwebp": {
             "available": bool(cwebp),
             "path": cwebp,
-            "formats": sorted(ext for ext in CWEBP_DIRECT_EXTS if cwebp and _cwebp_direct(cwebp, ext)),
+            "formats": sorted(
+                ext for ext, mime in MIME_BY_EXT.items() if cwebp and _cwebp_direct(cwebp, mime.split("/")[1])
+            ),
         },
         "sips": {"available": bool(sips), "path": sips, "formats": sorted(MIME_BY_EXT.keys())},
         "ffmpeg": {
@@ -808,6 +829,11 @@ def run_doctor(repo_root=None):
     has_encoder = any(info["available"] for info in encoders.values())
     if ffmpeg and not ffmpeg_ok:
         warnings.append("FFmpeg 未通过 WebP 试编码，请检查构建选项")
+    if os.environ.get("IMGSKIM_BIN") and not (cwebp or sips or ffmpeg):
+        if find_executable("dwebp"):
+            warnings.append("仅能解码 IMGSKIM_BIN 返回的 WebP，JPEG 和 PNG 将保留原图")
+        else:
+            warnings.append("无法解码验证 IMGSKIM_BIN 的输出，Hook 将保留原图。请在本机安装 webp 或 FFmpeg")
     if not has_encoder:
         warnings.append("未找到可用编码器（cwebp/sips/ffmpeg） / No encoder found (cwebp/sips/ffmpeg)")
     elif not cwebp and not sips:

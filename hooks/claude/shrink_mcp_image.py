@@ -31,6 +31,11 @@ MIN_B64_LEN = env_int(
 )
 MODE = (os.environ.get("IMGSKIM_MCP_MODE") or os.environ.get("CLAUDE_MCP_IMG_MODE") or "shrink").strip().lower()
 MAX_WORKERS = env_int("IMGSKIM_MCP_CONCURRENCY", 4, min_value=1, max_value=8)
+OUTPUT_KEY = "updatedMCPToolOutput" if is_truthy_env("IMGSKIM_MCP_LEGACY_OUTPUT") else "updatedToolOutput"
+
+# Claude 的 tool_result 与 MCP 原生 CallToolResult 都可能包含非图片块。
+CLAUDE_BLOCK_TYPES = ("text", "image", "document", "search_result", "tool_reference", "browser_state")
+MCP_BLOCK_TYPES = ("text", "image", "audio", "resource", "resource_link")
 
 
 def offload(data, mime, cache=None):
@@ -174,8 +179,21 @@ def main():
         blocks = response
     else:
         return
-    if not isinstance(blocks, list):
+    if not isinstance(blocks, list) or not any(_is_image_block(block) for block in blocks):
         return
+
+    # 原生 MCP 的图片也可能直接放在列表里。Anthropic 图片的内容位于 source 内。
+    native_mcp = isinstance(response, dict) or any(
+        _is_image_block(block) and "source" not in block and "data" in block and "mimeType" in block for block in blocks
+    )
+    allowed = CLAUDE_BLOCK_TYPES + MCP_BLOCK_TYPES if native_mcp else CLAUDE_BLOCK_TYPES
+    # 避免把未知的类型标签写入会话。先检查整批，再转码或记账。
+    for index, block in enumerate(blocks):
+        if isinstance(block, dict) and block.get("type") in allowed:
+            continue
+        if MODE != "offload":
+            return
+        blocks[index] = _notice({}, "已省略无法识别的内容块")
 
     updated = process_blocks(blocks, no_resize, deadline)
     if updated == blocks:
@@ -186,7 +204,7 @@ def main():
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",
-                    "updatedToolOutput": result,
+                    OUTPUT_KEY: result,
                 }
             },
             ensure_ascii=False,

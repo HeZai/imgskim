@@ -114,7 +114,7 @@ Each agent supports a different upstream hook protocol. `imgskim` aligns strictl
 | Encoder | Output | Directly Supported Input Formats | Notes |
 | :--- | :--- | :--- | :--- |
 | `cwebp` (recommended) | `.webp` | PNG, JPEG, WebP, TIFF (build-dependent) | Install via `brew install webp` or `apt install webp`. On macOS, `sips` decodes TIFF when `cwebp` lacks TIFF support. |
-| `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Automatic macOS fallback when `cwebp` is absent, and pre-decoder for HEIC/GIF/BMP. |
+| `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Without `cwebp`, JPEG conversion requires a confirmed opaque input. An alpha channel or a failed check keeps the original (`transparency`). |
 | `ffmpeg` (Linux/macOS fallback) | `.webp` | PNG, JPEG, WebP, GIF, BMP, TIFF | Invoked with `-nostdin -protocol_whitelist file` and explicit image demuxers after magic-byte header validation. |
 
 > **Linux**　`cwebp` handles PNG/JPEG/WebP directly. An `ffmpeg` build with WebP encoding can also handle GIF/BMP/TIFF. HEIC/HEIF on Linux without `sips` safely returns `reason: "unsupported_format"` without touching the original file.
@@ -165,7 +165,7 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 
 ### Orientation and animation
 
-JPEGs with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged JPEGs remain eligible. GIF, PNG, WebP and TIFF transcoding is limited to confirmed static, single-page images. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
+For supported file extensions, the detected file format determines encoder selection and the small-image check. JPEG, PNG, WebP and TIFF images with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged images remain eligible. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
 
 ## Configuration & Bypass
 
@@ -182,7 +182,8 @@ JPEGs with EXIF orientation 2–8 or uncertain orientation keep the original (`e
 | `IMGSKIM_EXTRA_KEYWORDS` | *(empty)* | Extra keywords added to both detail tier & AGY `medium` |
 | `IMGSKIM_BYPASS` | `0` | Set to `1` to temporarily bypass compression across CLI & hooks |
 | `IMGSKIM_MCP_MODE` | `shrink` | Set `offload` to save each MCP image to a private file (`0600`) |
-| `IMGSKIM_MCP_MIN_B64` | `180000` | Inclusive per-image Base64 character threshold for compression. Saving files is independent of this threshold. |
+| `IMGSKIM_MCP_MIN_B64` | `180000` | Inclusive per-image Base64 character threshold. JPEG and WebP have no additional byte threshold. The 5% savings rule still applies. Saving files is independent of this threshold. |
+| `IMGSKIM_MCP_LEGACY_OUTPUT` | `0` | Set to `1` on older Claude Code clients such as 2.1.120 to emit only [`updatedMCPToolOutput`](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) for MCP. Read is unaffected. |
 | `IMGSKIM_MCP_CONCURRENCY` | `4` | Max concurrent workers (`1..8`) for multi-image MCP responses |
 | `IMGSKIM_FULLPAGE_ACTION` | `block` | Set `warn` to add a hint instead of denying inline `fullPage` captures |
 | `IMGSKIM_BIN` | *(in-process)* | Optional override to force hooks to invoke an external `imgskim` binary |
@@ -192,7 +193,11 @@ JPEGs with EXIF orientation 2–8 or uncertain orientation keep the original (`e
 
 Collection is opt-in. Updates and resets share a lock. Complete, valid legacy aggregates are accepted. Conflicting files, links and unsafe directories are preserved with a warning. Choose a dedicated private directory to resolve a conflict. Both `--stats` and `--reset-stats` exit nonzero on conflicts. Stats store no paths, images or cloud costs. Debugging is off by default. Events, reasons and short path digests go to stderr without filenames, URIs or arbitrary MIME values.
 
-MCP `shrink` keeps malformed image blocks. In `offload` mode, bypassed, below-threshold or unprofitable images retain their original response bytes on disk. Unknown MIME types use `.bin`. Missing data, invalid Base64 and write failures produce error text only. Other blocks remain in order.
+Native MCP images can appear in a list or in an object's `content` array. Both forms preserve `audio`, `resource` and `resource_link` blocks in their original order. For mixed responses with unknown block types, `shrink` skips the entire rewrite. `offload` replaces unknown blocks with text notices and continues saving images.
+
+`shrink` keeps malformed image blocks. In `offload` mode, bypassed, below-threshold or unprofitable images retain their original response bytes on disk. Unknown MIME types use `.bin`. Missing data, invalid Base64 and write failures produce error text only.
+
+When using `IMGSKIM_BIN`, the hook still needs a local decoder to verify each copy. Make sure the hook can find `cwebp`, `ffmpeg`, `sips` or, for WebP only, `dwebp`. If no decoder is available, the hook keeps the original. Run `--doctor` or enable `IMGSKIM_DEBUG=1` to look for `decoder_unavailable`. For non-JPEG inputs, the hook accepts an external JPEG only when `sips` confirms the input has no alpha channel. Without `sips`, it keeps the original in this case.
 
 ### Legacy Environment Variables (Backward Compatible)
 
