@@ -13,6 +13,7 @@ from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_limits  # noqa:
 from imgskim_hook import generated_preview, run_imgskim  # noqa: E402
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_CALL_ID_RE = re.compile(r"[a-zA-Z0-9_-]+")
 
 
 def _is_truthy(val):
@@ -44,9 +45,9 @@ def _is_within_cwd(cwd_real, target_real):
         return False
 
 
-def _generated_root():
+def _generated_roots(cwd):
     home = os.environ.get("CODEX_HOME") or Path.home() / ".codex"
-    return Path(home) / "generated_images"
+    return Path(home) / "generated_images", Path(cwd) / "generated_images"
 
 
 def _generated_dirs(payload, cwd):
@@ -54,7 +55,8 @@ def _generated_dirs(payload, cwd):
     session = payload.get("session_id")
     if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", session):
         return ()
-    return (_generated_root() / session, Path(cwd) / "generated_images")
+    codex_root, workspace_root = _generated_roots(cwd)
+    return codex_root / session, workspace_root
 
 
 def _warm_generated(payload, cwd):
@@ -63,7 +65,7 @@ def _warm_generated(payload, cwd):
     if (
         payload.get("tool_name") != "image_genimagegen"
         or not isinstance(call_id, str)
-        or not re.fullmatch(r"[a-zA-Z0-9_-]+", call_id)
+        or not _CALL_ID_RE.fullmatch(call_id)
         or not isinstance(response, list)
         or not any(isinstance(item, dict) and item.get("type") == "input_image" for item in response)
     ):
@@ -88,15 +90,20 @@ def _workspace_preview(cwd, resolved):
     if not _is_within_cwd(cwd_real, target_real):
         debug_log("codex_skip_outside_cwd", path=resolved)
         return None
-    # 从用户主目录启动时，其他会话的生图及其别名也可能位于 cwd 内。
-    # 这些路径不能落入普通图片的有损压缩流程。
-    if _generated_root() in Path(target_real).parents:
-        return None
     try:
         st = os.stat(target_real)
+        # 硬链接的其他路径可能位于生图目录，无法确定来源时保留原图。
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        # 按目录身份排除两个生图目录，避免软链接、.. 或大小写别名进入有损流程。
+        for root in _generated_roots(cwd):
+            try:
+                root_info = root.stat()
+            except FileNotFoundError:
+                continue
+            if any(os.path.samestat(root_info, parent.stat()) for parent in Path(target_real).parents):
+                return None
     except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
         return None
     ext = os.path.splitext(target_real)[1].lower()
     if ext not in MIME_BY_EXT or bypass(resolved, real_path=target_real):
@@ -152,7 +159,8 @@ def main():
     if (
         payload.get("tool_name") == "view_image"
         and path.parent in _generated_dirs(payload, cwd)
-        and re.fullmatch(r"[a-zA-Z0-9_-]+\.png", path.name)
+        and path.suffix == ".png"
+        and _CALL_ID_RE.fullmatch(path.stem)
     ):
         if tool_input.get("detail") not in (None, "auto", "low"):
             return

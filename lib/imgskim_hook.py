@@ -28,10 +28,13 @@ def resolve_imgskim():
     return shutil.which("imgskim") or os.path.expanduser("~/.local/bin/imgskim")
 
 
-def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS):
+def _run_external_imgskim(path, options, *, cache_root=None, remaining=HOOK_SECONDS, hash_source=False):
     """通过外部 CLI 子进程执行压缩，保留 IMGSKIM_BIN 覆盖与超时隔离。"""
     # 旧版 CLI 可能返回收益不足的副本，在当前 Hook 验收后再统计。
     env = dict(os.environ, _IMGSKIM_ENCODE_SECONDS=str(max(1, int(remaining - 1))), IMGSKIM_STATS="0")
+    if hash_source:
+        # 外部 imgskim 自行计算摘要，避免把调用方提供的值当作文件内容。
+        env["_IMGSKIM_HASH_SOURCE"] = "1"
     if cache_root:
         env["IMGSKIM_CACHE_DIR"] = cache_root
     try:
@@ -65,6 +68,7 @@ def run_imgskim(
     min_bytes=200000,
     no_resize=False,
     exact_png=False,
+    hash_source=False,
     cache_root=None,
     content_digest=None,
     inline_temp_dir=None,
@@ -95,7 +99,9 @@ def run_imgskim(
             cli_opts.extend(["--min-bytes", str(min_bytes)])
         if no_resize:
             cli_opts.append("--no-resize")
-        result = _run_external_imgskim(path, cli_opts, cache_root=cache_root, remaining=remaining)
+        result = _run_external_imgskim(
+            path, cli_opts, cache_root=cache_root, remaining=remaining, hash_source=hash_source
+        )
         if track_stats:
             record_stats(result or {"changed": False})
         return result
@@ -110,6 +116,7 @@ def run_imgskim(
             min_bytes=min_bytes,
             no_resize=no_resize,
             exact_png=exact_png,
+            hash_source=hash_source,
             deadline=encode_deadline,
             cache_dir=cache_root,
             content_digest=content_digest,
@@ -147,7 +154,9 @@ def generated_preview(path, *, warm=False):
 
     # AGY 的读图 Hook 只有 5 秒，预热和按需转码都要给原工具留出时间。
     # Codex 按最近图片编辑时会选中回看内容。PNG 预览必须与原图逐像素一致。
-    result = run_imgskim(str(path), deadline=deadline, exact_png=fmt == "png", track_stats=False)
+    result = run_imgskim(
+        str(path), deadline=deadline, exact_png=fmt == "png", hash_source=True, min_bytes=0, track_stats=False
+    )
     if not result:
         return None
     # PNG 可能包含透明通道，不能用 JPEG 预览替换。外部 CLI 的输出也要核对实际格式。

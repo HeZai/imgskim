@@ -33,6 +33,12 @@ AGY = ROOT / "hooks/agy/image_guard.py"
 GUARD = ROOT / "hooks/shared/guard_fullpage.py"
 FIXTURES = ROOT / "tests/fixtures/contracts/v1"
 HAS_WEBP = bool(imgskim_core.find_cwebp())
+# 8×8 灰阶 JPEG，避免测试依赖额外的 JPEG 编码器。
+GRAY_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwc"
+    "KDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAA"
+    "AAAAAAAAAD/2gAIAQEAAD8AO//Z"
+)
 
 
 def b64(data):
@@ -306,6 +312,22 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertFalse(self.cache_dir.exists())
 
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_codex_generated_hardlink_keeps_the_original(self):
+        image = self.cwd / "generated_images/call_123.png"
+        image.parent.mkdir()
+        image.write_bytes(self.png_bytes)
+        alias = self.cwd / "latest.png"
+        os.link(image, alias)
+        payload = {
+            "cwd": str(self.cwd),
+            "session_id": "current",
+            "tool_name": "view_image",
+            "tool_input": {"path": str(alias), "detail": "original"},
+        }
+        self.assertEqual(invoke_script(CODEX, payload=payload).stdout, "")
+        self.assertFalse(self.cache_dir.exists())
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
     def test_codex_workspace_generation_uses_original_size_even_on_a_cache_miss(self):
         folder = self.cwd / "generated_images"
         folder.mkdir()
@@ -319,6 +341,86 @@ class ContractAndRegressionTests(unittest.TestCase):
         self.assertEqual(copy.read_bytes()[12:16], b"VP8L")
         args["detail"] = "original"
         self.assertEqual(invoke_script(CODEX, payload=payload).stdout, "")
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_codex_generated_aliases_never_use_workspace_compression(self):
+        # 两个生图目录均在工作区内，确保测试不会被越界检查提前放行。
+        home = self.cwd / "real-home"
+        linked_home = self.cwd / "codex-home"
+        linked_home.symlink_to(home, target_is_directory=True)
+        (self.cwd / "other").mkdir()
+        for folder in (self.cwd / "generated_images", home / "generated_images/current"):
+            folder.mkdir(parents=True)
+            image = folder / "call_123.png"
+            image.write_bytes(self.png_bytes)
+            alias = self.cwd / f"{folder.name}-latest.png"
+            alias.symlink_to(image)
+            aliases = [alias.name, f"other/../{image.relative_to(self.cwd)}"]
+            other_case = str(image.relative_to(self.cwd)).replace("generated_images", "GENERATED_IMAGES")
+            if (self.cwd / other_case).is_file():
+                aliases.append(other_case)
+            for name in aliases:
+                for detail in ("auto", "original", "high"):
+                    payload = {
+                        "cwd": str(self.cwd),
+                        "session_id": "current",
+                        "tool_name": "view_image",
+                        "tool_input": {"path": name, "detail": detail},
+                    }
+                    with self.subTest(name=name, detail=detail):
+                        self.assertEqual(invoke_script(CODEX, payload=payload, CODEX_HOME=str(linked_home)).stdout, "")
+            self.assertEqual(image.read_bytes(), self.png_bytes)
+        self.assertFalse(self.cache_dir.exists())
+
+    @unittest.skipUnless(HAS_WEBP and shutil.which("dwebp"), "需要 cwebp 和 dwebp")
+    def test_generated_png_edit_tracks_content_even_if_size_and_time_are_preserved(self):
+        image = self.local_png
+        original = image.stat()
+        blue = imgskim_hook.generated_preview(image, warm=True)
+        row = b"\xff\x00\x00" * 1600
+        replacement = self.cwd / "replacement.png"
+        replacement.write_bytes(make_png(rows=[row] * 180))
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(image)
+        self.assertEqual(image.stat().st_size, original.st_size)
+        self.assertEqual(image.stat().st_mtime_ns, original.st_mtime_ns)
+        red = imgskim_hook.generated_preview(image)
+        self.assertNotEqual(blue["path"], red["path"])
+        pixels = subprocess.check_output(["dwebp", red["path"], "-quiet", "-ppm", "-o", "-"], timeout=5)
+        self.assertEqual(pixels.split(b"\n", 3)[3], row * 180)
+        image.touch()
+        self.assertEqual(imgskim_hook.generated_preview(image)["path"], red["path"])
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_generated_preview_never_publishes_a_replacement_under_the_old_digest(self):
+        image = self.local_png
+        encode = imgskim_core.encode
+
+        def replace_then_encode(*args, **kwargs):
+            replacement = self.cwd / "new.png"
+            replacement.write_bytes(make_png(rows=[b"\xff\x00\x00" * 1600] * 180))
+            replacement.replace(image)
+            return encode(*args, **kwargs)
+
+        with patch.object(imgskim_core, "encode", side_effect=replace_then_encode):
+            self.assertIsNone(imgskim_hook.generated_preview(image))
+        self.assertFalse(list(imgskim_common.cache_dir_path().glob("skim-*")))
+        self.assertIsNotNone(imgskim_hook.generated_preview(image))
+
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_generated_jpeg_replacement_changes_preview_with_same_metadata(self):
+        # 灰度值 120 和 136 的两张 JPEG 只有一个编码字节不同。
+        image = self.cwd / "generated.jpg"
+        for external in ("", str(CLI)):
+            with self.subTest(external=external), patch.dict(os.environ, IMGSKIM_BIN=external):
+                image.write_bytes(GRAY_JPEG.ljust(210000, b"\0"))
+                before = image.stat()
+                preview = imgskim_hook.generated_preview(image)
+                image.write_bytes((GRAY_JPEG[:-3] + b"\x43\xff\xd9").ljust(before.st_size, b"\0"))
+                os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+                updated = imgskim_hook.generated_preview(image)
+                self.assertNotEqual(Path(preview["path"]).read_bytes(), Path(updated["path"]).read_bytes())
+                self.assertEqual(imgskim_hook.generated_preview(image)["path"], updated["path"])
 
     def test_generated_preview_rejects_animated_invalid_and_linked_sources_before_encoding(self):
         image = self.cwd / "gen.png"
@@ -391,19 +493,15 @@ class ContractAndRegressionTests(unittest.TestCase):
 
     # --- Group 3: AGY shared rules, keyword boundary, preview != review ---
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
-    def test_agy_generated_jpeg_edit_warms_only_the_output_and_reuses_it(self):
-        # 8×8 灰阶 JPEG，补齐至小图跳过阈值以上，避免测试依赖额外的 JPEG 编码器。
-        raw = base64.b64decode(
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwc"
-            "KDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAA"
-            "AAAAAAAAAD/2gAIAQEAAD8AO//Z"
-        ).ljust(210000, b"\0")
+    def test_agy_generated_small_jpeg_edit_warms_only_the_output_and_reuses_it(self):
+        raw = GRAY_JPEG
         folder = Path.home() / ".gemini/antigravity-cli/brain/root"
         folder.mkdir(parents=True)
         original = folder / "first_1797912345678.jpg"
         edited = folder / "second_1797912345689.jpg"
         original.write_bytes(raw)
         edited.write_bytes(raw)
+        self.assertEqual(imgskim_core.slim_image(str(edited))["reason"], "already_small")
         calls = self.trace_cwebp()
         payload = {
             "conversationId": "child",

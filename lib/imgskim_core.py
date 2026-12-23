@@ -419,6 +419,28 @@ def _publish_to_output_dir(src_path, out_dir, in_path, out_ext, digest):
     raise FileExistsError(f"无法在输出目录中找到未占用的目标文件名：{out_dir}")
 
 
+def _source_digest(path, deadline):
+    """分块计算生图版本，避免大图一次性读入内存。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        while chunk := source.read(1024 * 1024):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _same_source(path, before):
+    """编码器会重新打开路径，源文件在读取或编码期间被替换时不能复用或发布副本。"""
+    after = os.lstat(path)
+    return (
+        os.path.samestat(before, after)
+        and before.st_size == after.st_size
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+    )
+
+
 def slim_image(
     in_path,
     max_edge=None,
@@ -427,6 +449,7 @@ def slim_image(
     no_resize=False,
     *,
     exact_png=False,
+    hash_source=False,
     deadline=None,
     dry_run=False,
     output_dir=None,
@@ -520,7 +543,15 @@ def slim_image(
             **original,
         }
 
-    # 本地文件沿用旧缓存键，内联图片只按已授权的响应内容识别，不依赖临时路径。
+    # 普通文件沿用旧缓存键。生图和内联图片按内容区分版本，避免同大小、同时间的换图误用旧缓存。
+    hash_source = exact_png or hash_source or os.environ.get("_IMGSKIM_HASH_SOURCE") == "1"
+    if hash_source:
+        try:
+            content_digest = _source_digest(real_in, deadline)
+        except TimeoutError:
+            return unchanged("timeout")
+        except OSError:
+            return unchanged("missing")
     identity = (real_in, st.st_mtime_ns) if content_digest is None else (content_digest, ext)
     key = (*identity, st.st_size, max_edge, quality, no_resize, encoder, out_ext)
     if exact_png:
@@ -547,6 +578,8 @@ def slim_image(
                 if not skip_cleanup:
                     cleanup_cache(cache, st, protected_paths=protected_paths)
                 out_path, new_bytes, dims = cache_target(cache, digest, out_ext, st, protected_paths, cached_dimensions)
+                if hash_source and not _same_source(real_in, st):
+                    return unchanged("source_changed")
                 work_dir = None if new_bytes else tempfile.TemporaryDirectory(dir=cache)
             except OSError:
                 if inline_temp_dir is None:
@@ -592,6 +625,8 @@ def slim_image(
                     new_bytes = target.stat().st_size
                 if not has_byte_savings(st.st_size, new_bytes):
                     return unchanged("no_gain")
+                if hash_source and not _same_source(real_in, st):
+                    return unchanged("source_changed")
                 target.chmod(0o600)
                 if out_dir is None:
                     try:

@@ -40,9 +40,11 @@
     {
       "name": "generated_png_in_different_session_ignored",
       "input": {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "view_image",
         "session_id": "session-2",
         "cwd": "{{CWD}}",
-        "tool_input": {"path": "{{CODEX_DIR}}/exec-123.png"}
+        "tool_input": {"path": "{{CODEX_DIR}}/exec-123.png", "detail": "auto"}
       },
       "expect_empty": true
     },

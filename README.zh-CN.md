@@ -40,8 +40,8 @@ Prompt Caching 只省 Token 费用，不省上行流量。无状态 HTTP 重放�
 
 升级后重新运行 `imgskim --init codex` 和 `imgskim --init agy` 补齐生图 Hook，在 Codex 的 `/hooks` 中检查新增命令。生成或编辑成功后，Hook 为本次落盘的图片生成私有预览。未命中缓存时，回看也可按需生成。只有实际采用的预览计入节省统计。
 
-- **Codex** 识别 `$CODEX_HOME/generated_images/<session_id>/`（默认位于 `~/.codex`）和 `<cwd>/generated_images/`。按最近图片编辑可能选中刚回看的图片，因此生图 PNG 只使用原尺寸无损 WebP，保留透明像素的 RGB。指定 `detail: "original"` 或 `"high"` 时读取原图。
-- **AGY** 识别 `~/.gemini/antigravity*/brain/<会话 ID>/` 下的生图，包括 `image-generator` 子代理保存到主会话的图片。JPEG 的 `low` 预览可有损压缩和缩放，`medium`、`high` 使用原图。编辑请引用原始保存路径。两端均保留原图和编辑参考图参数。
+- **Codex** 识别 `$CODEX_HOME/generated_images/<session_id>/`（默认位于 `~/.codex`）和 `<cwd>/generated_images/`。按最近图片编辑可能选中刚回看的图片，因此生图 PNG 只使用原尺寸无损 WebP，保留透明像素的 RGB。指定 `detail: "original"`、`"high"` 或通过软链接、含 `..` 的别名访问生图时，保留原图路径。Codex 也会跳过有多个硬链接的文件，因为单凭读取路径无法确定其来源。
+- **AGY** 识别 `~/.gemini/antigravity*/brain/<会话 ID>/` 下的生图，包括 `image-generator` 子代理保存到主会话的图片。JPEG 的 `low` 预览可有损压缩和缩放。即使生图不超过 200,000 字节也会尝试编码，至少节省 5% 才采用。`medium`、`high` 使用原图。编辑请引用原始保存路径。两端均保留原图和编辑参考图参数。
 - **生图 PNG** 仅处理 8 位静态图，使用 `cwebp -z 7 -exact` 和独立缓存。缺少 `cwebp`、显式配置外部 `IMGSKIM_BIN`、超时或节省不足 5% 时保留原图。
 
 [Codex](https://learn.chatgpt.com/docs/hooks#posttooluse) 和 [AGY](https://antigravity.google/docs/hooks/#posttooluse) 的 Hook 保留首次返回的内联图片。**节省的是后续回看的图片字节**。imgskim 不改写既有会话历史和提示缓存键，服务端是否命中缓存由平台决定。
@@ -179,7 +179,9 @@ CLI 和三端 Hook 只采用实际文件体积比原图**至少减少 5%** 的�
 
 ## 缓存清理
 
-CLI、Codex 和 AGY 生图回看会复用未变动文件的合格副本。默认情况下，Claude Code 的 `Read` 和 MCP `shrink` 按已授权响应的图片内容和编码参数复用合格副本。内联原图只写入临时目录，私有缓存中的副本可跨会话保留至清理时。显式指定 `IMGSKIM_BIN` 时内联缓存仅本次有效，MCP `offload` 仅保留最终落盘文件。
+Codex 和 AGY 的生图预览按源文件内容摘要和编码方式复用。即使替换图片时保留了路径、文件大小和修改时间，新内容也会生成独立副本。若使用 `IMGSKIM_BIN` 处理生图 JPEG，请同步升级外部 imgskim。普通 CLI 文件仍按路径、修改时间、大小和编码参数复用缓存。
+
+默认情况下，Claude Code 的 `Read` 和 MCP `shrink` 按已授权响应的图片内容和编码参数复用合格副本。内联原图只写入临时目录，私有缓存中的副本可跨会话保留至清理时。显式指定 `IMGSKIM_BIN` 时内联缓存仅本次有效，MCP `offload` 仅保留最终落盘文件。
 
 **自动清理默认关闭。** 默认情况下，缓存保存在当前用户的私有缓存根目录（优先 `XDG_CACHE_HOME`、`~/Library/Caches` 或 `~/.cache`，不可用时回退系统临时目录）下的 `imgskim-<UID>/`，目录权限 `0700`、文件权限 `0600`（非 POSIX 环境自动安全降级）。可通过 `IMGSKIM_CACHE_DIR` 指定自定义父目录。
 
