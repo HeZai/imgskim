@@ -147,6 +147,12 @@ def main(argv=None):
     )
     parser.add_argument("--no-resize", action="store_true", help="Transcode only without changing pixel dimensions")
     parser.add_argument("--recursive", "-r", action="store_true", help="Recursively scan directories in batch mode")
+    parser.add_argument(
+        "--jobs",
+        type=_ranged_int(1, 4),
+        default=1,
+        help="Parallel jobs for private cache batches (1-4, default: 1). Single files, --dry-run and --output-dir run serially",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without writing files")
     parser.add_argument("--output-dir", default=None, help="Write compressed copies to a safe directory")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
@@ -308,6 +314,7 @@ def main(argv=None):
         min_bytes=args.min_bytes,
         no_resize=args.no_resize,
         recursive=args.recursive,
+        jobs=args.jobs,
         dry_run=args.dry_run,
         output_dir=args.output_dir,
     )

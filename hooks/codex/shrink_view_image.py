@@ -10,7 +10,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_limits  # noqa: E402
-from imgskim_hook import run_imgskim  # noqa: E402
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -102,6 +101,8 @@ def main():
         return
 
     # 原路径只参与规则匹配，避免转码时重新跟随已切换的截图软链接。
+    from imgskim_hook import run_imgskim
+
     _, max_edge, quality = image_limits(resolved, real_path=target_real)
     res = run_imgskim(target_real, max_edge=max_edge, quality=quality)
     if not res:

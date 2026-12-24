@@ -3,13 +3,14 @@
 import io
 import json
 import os
+import re
 import runpy
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.check_release_ci import wait_for_ci
+from scripts.check_release_ci import REQUIRED, wait_for_ci
 
 SHA = "52e2876c74b4e29d50da1757eca52963056fb513"
 RUN = {
@@ -66,6 +67,33 @@ def run_ci_check(*args, output=""):
     script = str(Path(__file__).resolve().parents[1] / "scripts" / "check_release_ci.py")
     with patch("sys.argv", [script, SHA, *args]), patch.dict(os.environ, GITHUB_OUTPUT=output):
         runpy.run_path(script, run_name="__main__")
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[1]
+        self.workflow = (self.root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+    def test_release_checks_match_ci_jobs_and_steps(self):
+        # 按当前工作流的命名步骤和 include 矩阵展开。结构变更时要求同步复核发布门禁。
+        jobs = {}
+        for block in re.split(r"^  [\w-]+:\s*$", self.workflow.split("\njobs:\n")[1], flags=re.M)[1:]:
+            name = re.search(r"^    name: (.+)$", block, re.M)[1]
+            steps = re.findall(r"^      - name: (.+)$", block, re.M)
+            rows = re.findall(r'^          - os: (\S+)\n            python-version: "([^"]+)"$', block, re.M)
+            for runner, version in rows or [("", "")]:
+
+                def expand(value, runner=runner, version=version):
+                    return value.replace("${{ matrix.os }}", runner).replace("${{ matrix.python-version }}", version)
+
+                self.assertNotIn(expand(name), jobs)
+                jobs[expand(name)] = [expand(step) for step in steps]
+        self.assertEqual(jobs, {name: ["Checkout repository", *steps] for name, steps in REQUIRED.items()})
+
+    def test_ci_uses_the_pre_commit_ruff_version(self):
+        config = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        version = re.search(r"ruff-pre-commit\s+rev: v([0-9.]+)", config)[1]
+        self.assertIn(f"run: python -m pip install ruff=={version}\n", self.workflow)
 
 
 class ReleaseTests(unittest.TestCase):

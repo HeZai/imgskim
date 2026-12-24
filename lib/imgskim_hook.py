@@ -13,6 +13,7 @@ from imgskim_common import (
     ENCODE_SECONDS,
     ENCODERS,
     EXT_BY_MIME,
+    HOOK_SECONDS,
     debug_log,
     has_byte_savings,
     image_limits,
@@ -28,9 +29,6 @@ from imgskim_core import (
     source_version,
 )
 from imgskim_metadata import preservation_reason
-
-# 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
-HOOK_SECONDS = ENCODE_SECONDS + 2
 
 
 def resolve_imgskim():
@@ -172,10 +170,7 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None,
     if not ext:
         return None
 
-    max_edge = None
-    quality = None
-    if source_path:
-        _, max_edge, quality = image_limits(source_path)
+    tier, max_edge, quality = image_limits(source_path)
 
     # 原始字节只写入本次临时目录。外部 CLI 及单独落盘的 MCP 图片不持久化中间副本。
     reuse_cache = reuse_cache and not os.environ.get("IMGSKIM_BIN")
@@ -202,7 +197,7 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None,
                 if result:
                     data = Path(result["path"]).read_bytes()
                     if has_byte_savings(len(raw), len(data)) and isinstance(result.get("mime"), str):
-                        result.update(orig_bytes=len(raw), new_bytes=len(data))
+                        result.update(orig_bytes=len(raw), new_bytes=len(data), tier=tier)
                         if track_stats:
                             record_stats(result)
                         return data, result

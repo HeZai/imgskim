@@ -103,6 +103,13 @@ class ContractAndRegressionTests(IsolatedCase):
             "{{LOCAL_PNG_ABS}}": str(self.local_png),
             "{{PNG_B64}}": b64(self.png_bytes),
         }
+        if HAS_WEBP:
+            source = self.cwd / "wide.png"
+            webp = self.cwd / "wide.webp"
+            source.write_bytes(make_png(2560, 1440, compression=1))
+            subprocess.run([imgskim_core.find_cwebp(), "-quiet", source, "-o", webp], check=True)
+            self.assertLess(webp.stat().st_size, 200000)
+            placeholders["{{WIDE_WEBP_B64}}"] = b64(webp.read_bytes())
         fixtures = sorted(FIXTURES.glob("v*/*.json"))
         self.assertTrue(fixtures, "未找到版本化 Hook 契约样例")
         for fixture_path in fixtures:
@@ -225,7 +232,7 @@ class ContractAndRegressionTests(IsolatedCase):
         ):
             payload = {"cwd": str(self.cwd), flag: True, "tool_input": {"path": path_arg}}
             stdout_buf = io.StringIO()
-            with patch.object(mod, "run_imgskim") as mock_run:
+            with patch.object(imgskim_hook, "run_imgskim") as mock_run:
                 with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
                     with patch.object(sys, "stdout", stdout_buf):
                         mod.main()
@@ -252,7 +259,7 @@ class ContractAndRegressionTests(IsolatedCase):
             self.assertEqual(Path(path).read_bytes(), self.png_bytes)
             self.assertEqual((options["max_edge"], options["quality"]), (2048, 85))
 
-        with patch.object(mod, "run_imgskim", side_effect=transcode) as run:
+        with patch.object(imgskim_hook, "run_imgskim", side_effect=transcode) as run:
             with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
                 mod.main()
             run.assert_called_once()
@@ -818,20 +825,26 @@ class ContractAndRegressionTests(IsolatedCase):
                 cache.unlink()
 
     def test_doctor_checks_ffmpeg_webp_output(self):
+        ffmpeg = self.cwd / "ffmpeg"
+        ffmpeg.write_bytes(b"no webp")
         with (
             patch.object(imgskim_core, "find_cwebp", return_value=None),
             patch.object(imgskim_core, "find_sips", return_value=None),
-            patch.object(imgskim_core, "find_ffmpeg", return_value="/fake/ffmpeg"),
+            patch.object(imgskim_core, "find_ffmpeg", return_value=str(ffmpeg)),
         ):
             with patch.object(subprocess, "check_output", return_value=b"") as probe:
                 report = imgskim_core.run_doctor()
                 self.assertFalse(report["encoders"]["ffmpeg"]["available"])
                 self.assertFalse(report["ok"])
                 self.assertIn("webp", probe.call_args.args[0])
+                ffmpeg.write_bytes(b"with webp")
                 probe.return_value = b"RIFF\x08\x00\x00\x00WEBPVP8 "
                 self.assertTrue(imgskim_core.run_doctor()["ok"])
+                ffmpeg.write_bytes(b"timeout")
                 probe.side_effect = subprocess.TimeoutExpired("ffmpeg", 3)
                 self.assertFalse(imgskim_core.run_doctor()["ok"])
+                probe.side_effect = None
+                self.assertTrue(imgskim_core.run_doctor()["ok"])
 
     def test_doctor_reports_missing_hooks_in_json_and_text(self):
         repo = self.root / "incomplete"

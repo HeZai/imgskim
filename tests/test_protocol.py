@@ -8,10 +8,144 @@ from pathlib import Path
 from unittest import skipUnless
 
 from test_contracts import CLI, CODEX, HAS_WEBP, MCP, READ, IsolatedCase, b64, imgskim_common, invoke_script, make_png
-from test_images import CORNERS
+from test_images import CORNERS, oriented_jpeg
 
 
 class ProtocolTests(IsolatedCase):
+    def test_offload_data_urls_are_saved_or_redacted_in_single_and_mixed_responses(self):
+        raw = make_png(32, 16)
+        data = b64(raw)
+        block = {"type": "image", "source": {"type": "url", "url": f" DaTa:image/png;BASE64,{data}"}}
+        native = {"type": "image", "data": data, "mimeType": "image/png"}
+        reference = {"type": "image", "source": {"type": "file", "file_id": "file_example"}}
+        for content in ([block], [native, block, reference]):
+            payload = {"tool_response": {"content": content, "isError": False}}
+            self.assertFalse(invoke_script(MCP, payload=payload).stdout)
+            for cache in (self.cache_dir, self.local_png):
+                proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload", IMGSKIM_CACHE_DIR=str(cache))
+                self.assertNotIn(data, proc.stdout + proc.stderr)
+                updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]["content"]
+                if len(content) > 1:
+                    self.assertEqual(updated.pop(), reference)
+                for notice in updated:
+                    self.assertEqual(notice["type"], "text")
+                    if cache == self.cache_dir:
+                        path = Path(notice["text"].split("至 ")[1][:-1])
+                        self.assertEqual(path.read_bytes(), raw)
+                    else:
+                        self.assertIn("失败", notice["text"])
+        for url in ("data:image/png;base64,SECRET?", "data:image/png,SECRET", "data:text/plain;base64,SECRET"):
+            payload = {"tool_response": [{"type": "image", "source": {"type": "url", "url": url}}]}
+            proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload")
+            self.assertNotIn("SECRET", proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]["type"], "text")
+
+    def test_offload_references_are_not_inline_images(self):
+        refs = [
+            {"type": "image", "source": {"type": "url", "url": "https://example.invalid/test.png"}},
+            {"type": "image", "source": {"type": "file", "file_id": "file_test"}},
+        ]
+        env = {"IMGSKIM_MCP_MODE": "offload", "IMGSKIM_STATS": "1"}
+        for response in (refs, {"content": refs, "isError": False}):
+            self.assertFalse(invoke_script(MCP, payload={"tool_response": response}, **env).stdout)
+        self.assertFalse(self.cache_dir.exists())
+        for bad in (dict(refs[0], data="SECRET"), dict(refs[1], source=dict(refs[1]["source"], data="SECRET"))):
+            proc = invoke_script(MCP, payload={"tool_response": [bad]}, **env)
+            self.assertNotIn("SECRET", proc.stdout)
+            self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]["type"], "text")
+
+    def test_offload_redacts_disguised_and_conflicting_references(self):
+        data = b64(make_png(32, 16))
+        url = "data:image/png;base64," + data
+        sources = [
+            {"type": "url", "url": "\x01" + url},
+            {"type": "url", "url": "da\tta" + url[4:]},
+            {"type": "url", "url": "da\r\nta" + url[4:]},
+            {"type": "file", "file_id": url},
+            {"type": "file", "file_id": "da\tta" + url[4:]},
+            {"type": "file", "file_id": "file_ok", "url": url},
+            {"type": "url", "url": "https://example.invalid/x", "file_id": url},
+            {"type": "url", "url": url, "file_id": "file_ok"},
+            {"type": "url", "url": "file:///tmp/image.png"},
+        ]
+        images = [{"type": "image", "source": source} for source in sources]
+        native = {"type": "image", "mimeType": "image/png", "data": data}
+        refs = [
+            {"type": "image", "source": {"type": "url", "url": "HTTP://example.invalid/a?b=1"}},
+            {"type": "image", "source": {"type": "file", "file_id": "file_example"}},
+        ]
+        for blocks in ([images[0]], [*images, native, *refs]):
+            payload = {"tool_response": blocks}
+            proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload")
+            self.assertTrue(proc.stdout)
+            self.assertNotIn(data, proc.stdout + proc.stderr)
+            updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+            for block in updated[: len(images)]:
+                self.assertEqual(block["type"], "text")
+                self.assertIn("无法落盘", block["text"])
+            if len(blocks) > 1:
+                self.assertIn("已保存至", updated[len(images)]["text"])
+                self.assertEqual(updated[-2:], refs)
+
+    def test_offload_accepts_folded_base64_before_threshold_and_rejects_other_characters(self):
+        raw = make_png(320, 100)
+        data = b64(raw)
+        folded = "\r\n".join(data[i : i + 76] for i in range(0, len(data), 76))
+        images = [
+            {"type": "image", "source": {"type": "url", "url": "data:image/png;base64," + folded}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": folded}},
+            {"type": "image", "mimeType": "image/png", "data": folded},
+        ]
+        invalid = [dict(images[-1], data=folded + suffix) for suffix in ("?", "\x01", "\u00a0")]
+        payload = {"tool_response": [*images, *invalid, dict(images[-1], data=" \t\r\n")]}
+        proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload", IMGSKIM_MCP_MIN_B64=str(len(data) + 1))
+        updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+        for block in updated[:3]:
+            self.assertIn("已保存至", block["text"])
+            self.assertEqual(Path(block["text"].split("至 ")[1][:-1]).read_bytes(), raw)
+        for block in updated[3:]:
+            self.assertIn("无法落盘", block["text"])
+        self.assertNotIn(data[:76], proc.stdout + proc.stderr)
+        self.assertFalse(invoke_script(MCP, payload=payload, IMGSKIM_MCP_MIN_B64="0").stdout)
+
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_mcp_ignores_temporary_directory_keywords(self):
+        block = {"type": "image", "mimeType": "image/png", "data": b64(self.png_bytes)}
+        for executable in ("", str(CLI)):
+            outputs = []
+            for name in ("normal", "review"):
+                folder = self.root / name
+                folder.mkdir(exist_ok=True)
+                proc = invoke_script(
+                    MCP, payload={"tool_response": [block]}, TMPDIR=str(folder), IMGSKIM_BIN=executable
+                )
+                self.assertTrue(proc.stdout)
+                outputs.append(proc.stdout)
+            self.assertEqual(*outputs)
+
+    def test_read_can_skip_small_jpeg_using_header_dimensions(self):
+        file = {"type": "image/jpeg", "base64": b64(CORNERS)}
+        payload = {"tool_input": {"file_path": "test.jpg"}, "tool_response": {"type": "image", "file": file}}
+        proc = invoke_script(READ, payload=payload, IMGSKIM_DEBUG="1")
+        self.assertFalse(proc.stdout)
+        self.assertIn("claude_read_skip_small_lossy", proc.stderr)
+        self.assertFalse(self.cache_dir.exists())
+
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_read_does_not_skip_mislabeled_png_or_underreported_jpeg(self):
+        for data, w, h in ((make_png(800, 600, compression=1), 800, 600), (oriented_jpeg(1), 32, 16)):
+            file = {
+                "type": "image/jpeg",
+                "base64": b64(data),
+                "originalSize": min(8000, len(data)),
+                "dimensions": {"originalWidth": w, "originalHeight": h},
+            }
+            payload = {"tool_input": {"file_path": "test.jpg"}, "tool_response": {"type": "image", "file": file}}
+            proc = invoke_script(READ, payload=payload)
+            self.assertTrue(proc.stdout)
+            updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]["file"]
+            self.assertEqual(updated["type"], "image/webp")
+
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_mcp_custom_threshold_replaces_the_binary_skip_for_small_jpegs(self):
         # 约 60 KB 的合法 JPEG，尺寸无需缩放，注释段使压缩收益稳定超过 5%。

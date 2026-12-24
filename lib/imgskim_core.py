@@ -26,6 +26,7 @@ from imgskim_common import (
     bypass,
     cache_status,
     cache_target,
+    cache_verified,
     cleanup_cache,
     debug_log,
     env_int,
@@ -34,11 +35,12 @@ from imgskim_common import (
     is_env_bypassed,
     private_cache,
     record_stats,
+    remember_verified,
     validate_int_range,
 )
-from imgskim_metadata import preservation_reason
+from imgskim_metadata import ffmpeg_png_alpha_safe, preservation_reason, read_lossy_dims
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
     "jpeg": "mjpeg",
@@ -157,47 +159,7 @@ def read_dims_fast(path):
             if head[:2] == b"BM" and len(head) >= 26 and int.from_bytes(head[14:18], "little") >= 40:
                 width, height = struct.unpack_from("<ii", head, 18)
                 return width, abs(height)
-            # WebP
-            if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
-                chunk = head[12:16]
-                if chunk == b"VP8X":
-                    w = 1 + int.from_bytes(head[24:27], "little")
-                    h = 1 + int.from_bytes(head[27:30], "little")
-                    return (w, h)
-                if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
-                    w, h = struct.unpack("<HH", head[26:30])
-                    return (w & 0x3FFF, h & 0x3FFF)
-                if chunk == b"VP8L" and head[20:21] == b"\x2f":
-                    bits = struct.unpack("<I", head[21:25])[0]
-                    return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
-            # JPEG
-            if head[:2] == b"\xff\xd8":
-                f.seek(2)
-                while True:
-                    marker_prefix = f.read(1)
-                    if not marker_prefix:
-                        break
-                    if marker_prefix != b"\xff":
-                        continue
-                    marker = f.read(1)
-                    while marker == b"\xff":
-                        marker = f.read(1)
-                    if not marker:
-                        break
-                    m = marker[0]
-                    if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
-                        continue
-                    seg_len_b = f.read(2)
-                    if len(seg_len_b) < 2:
-                        break
-                    seg_len = struct.unpack(">H", seg_len_b)[0]
-                    if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                        sof = f.read(5)
-                        if len(sof) == 5:
-                            h, w = struct.unpack(">HH", sof[1:5])
-                            return (w, h)
-                        break
-                    f.seek(max(0, seg_len - 2), 1)
+            return read_lossy_dims(f, head)
     except (OSError, ValueError, struct.error):
         pass
     return (0, 0)
@@ -269,7 +231,8 @@ def build_ffmpeg_command(executable, source, target, fmt, size, max_edge, qualit
     if resize:
         vf = f"scale='min({max_edge},iw)':'min({max_edge},ih)':force_original_aspect_ratio=decrease"
         cmd += ["-vf", vf]
-    cmd += ["-quality", str(quality), "-frames:v", "1", os.fspath(target)]
+    # 部分构建默认选择动画编码器，即使只输出一帧也带 ANIM 块。
+    cmd += ["-c:v", "libwebp", "-pix_fmt", "bgra", "-quality", str(quality), "-frames:v", "1", os.fspath(target)]
     return cmd
 
 
@@ -418,22 +381,61 @@ def _matches_dimensions(size, dims, edge):
     return max(dims) == edge and all(abs(d * max(size) - s * edge) < max(size) for s, d in zip(size, dims))
 
 
-def _decodable(path, fmt, deadline):
-    """在同一截止时间内实际解码，避免把只有可读尺寸头的文件交给代理。"""
+def _select_decoder(fmt):
+    """选择一次，确保缓存校验和实际解码使用相同的程序。"""
+    if fmt == "webp" and (executable := find_executable("dwebp")):
+        return "dwebp", executable
+    if executable := find_ffmpeg():
+        return "ffmpeg", executable
+    if executable := find_sips():
+        return "sips", executable
+    if fmt in ("webp", "png", "jpeg") and (executable := find_cwebp()):
+        return "cwebp", executable
+    return None
+
+
+def _decodable(path, fmt, deadline, *, cache_path=None):
+    """仅在副本字节、解码器及验证策略均相同时复用结论。外部 CLI 的输出每次解码。"""
     if detect_image_format(path) != fmt or preservation_reason(path, fmt):
         return False
+    decoder = _select_decoder(fmt)
+    if not decoder:
+        debug_log("decoder_unavailable", format=fmt)
+        return False
+    if cache_path is None:
+        return _decode_image(path, fmt, deadline, decoder)
+
+    version = source_version(path.stat())
+    try:
+        decoder_version = source_version(os.stat(decoder[1]))
+    except OSError:
+        return False
+    policy = ("decode-v2", cache_path.name, fmt, decoder, decoder_version)
+    fingerprint = hashlib.sha256(repr(policy).encode() + _source_digest(path, deadline)).hexdigest().encode()
+    verified = path == cache_path and cache_verified(cache_path.parent, fingerprint)
+    if not verified and not _decode_image(path, fmt, deadline, decoder):
+        return False
+    if source_version(path.stat()) != version:
+        return False
+    if not verified:
+        remember_verified(cache_path.parent, fingerprint)
+    return True
+
+
+def _decode_image(path, fmt, deadline, decoder):
+    name, executable = decoder
     try:
         if fmt == "jpeg":
             with open(path, "rb") as handle:
                 handle.seek(-2, os.SEEK_END)
                 if handle.read(2) != b"\xff\xd9":
                     return False
-        if fmt == "webp" and (decoder := find_executable("dwebp")):
-            run_encoder([decoder, "-quiet", path], deadline)
-        elif ffmpeg := find_ffmpeg():
+        if name == "dwebp":
+            run_encoder([executable, "-quiet", path], deadline)
+        elif name == "ffmpeg":
             run_encoder(
                 [
-                    ffmpeg,
+                    executable,
                     "-nostdin",
                     "-xerror",
                     "-err_detect",
@@ -452,26 +454,23 @@ def _decodable(path, fmt, deadline):
                 ],
                 deadline,
             )
-        elif sips := find_sips():
+        elif name == "sips":
             with tempfile.TemporaryDirectory(dir=path.parent) as work:
                 decoded = Path(work) / "decoded.png"
-                run_encoder([sips, "-s", "format", "png", path, "--out", decoded], deadline)
+                run_encoder([executable, "-s", "format", "png", path, "--out", decoded], deadline)
                 return read_dims_fast(decoded) == read_dims_fast(path)
-        elif fmt in ("webp", "png", "jpeg") and (cwebp := find_cwebp()):
-            # 仅安装了 cwebp 时，让它读完像素，丢弃输出。
-            run_encoder([cwebp, "-quiet", "-resize", "1", "1", path], deadline)
         else:
-            debug_log("decoder_unavailable", format=fmt)
-            return False
+            # 仅安装了 cwebp 时，让它读完像素，丢弃输出。
+            run_encoder([executable, "-quiet", "-resize", "1", "1", path], deadline)
     except (OSError, subprocess.CalledProcessError):
         return False
     return True
 
 
-def candidate_dimensions(path, fmt, size, edge, deadline):
+def candidate_dimensions(path, fmt, size, edge, deadline, *, cached=False):
     """缓存命中和外部 CLI 返回值都必须符合尺寸策略，并能完整解码。"""
     dims = read_dims_fast(path)
-    if _matches_dimensions(size, dims, edge) and _decodable(path, fmt, deadline):
+    if _matches_dimensions(size, dims, edge) and _decodable(path, fmt, deadline, cache_path=path if cached else None):
         return dims
     return None
 
@@ -574,12 +573,30 @@ def slim_image(
     encoder, err_reason = _select_encoder(img_format)
     if not encoder:
         return unchanged(err_reason)
-    if encoder[0] == "sips" and img_format != "jpeg" and not sips_confirms_opaque(encoder[1], real_in, deadline):
+    needs_alpha = (
+        encoder[0] == "sips" and img_format != "jpeg" and not sips_confirms_opaque(encoder[1], real_in, deadline)
+    )
+    if needs_alpha:
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg or img_format not in FFMPEG_DEMUXER_BY_FORMAT:
+            return unchanged("transparency")
+        encoder = ("ffmpeg", ffmpeg)
+    if encoder[0] == "ffmpeg" and img_format == "png" and not ffmpeg_png_alpha_safe(real_in):
         return unchanged("transparency")
 
     out_ext = ".jpg" if encoder[0] == "sips" else ".webp"
 
+    def encoding_blocker():
+        # 已有合格副本只需解码。预览和实际编码才检查当前 FFmpeg 构建能否写入 WebP。
+        if encoder[0] == "ffmpeg" and not _ffmpeg_can_encode_webp(encoder[1], deadline):
+            if deadline - time.monotonic() <= 0.05:
+                return "timeout"
+            return "transparency" if needs_alpha else "no_encoder"
+        return None
+
     if dry_run:
+        if reason := encoding_blocker():
+            return unchanged(reason)
         return {
             "changed": False,
             "dry_run": True,
@@ -612,6 +629,9 @@ def slim_image(
             return False
 
     key = (EXT_BY_MIME[mime] if inline else real_in, content_digest, max_edge, quality, no_resize, encoder, out_ext)
+    if img_format == "heif":
+        # 旧版 sips 预解码未核验中间 PNG 的方向，旧副本无法补验。
+        key += ("heif-orientation-v1",)
     digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:16]
     sips = find_sips()
 
@@ -619,16 +639,23 @@ def slim_image(
     output_format = "jpeg" if out_ext == ".jpg" else "webp"
 
     def cached_dimensions(path):
-        return candidate_dimensions(path, output_format, size, edge, deadline)
+        return candidate_dimensions(path, output_format, size, edge, deadline, cached=True)
 
     published = None
+    # 同一批次的别名可能命中同一键。等待前一项完成发布或撤回后，再重新判断缓存。
+    guard = protected_paths.cache_lock(digest) if isinstance(protected_paths, BatchInputs) else None
+    if guard is not None and not guard.acquire(timeout=max(0, deadline - time.monotonic())):
+        return unchanged("timeout")
     try:
         out_dir = _prepare_output_dir(output_dir) if output_dir is not None else None
         if out_dir is None:
             try:
                 cache = private_cache(cache_dir=cache_dir)
                 if not skip_cleanup:
-                    cleanup_cache(cache, st, protected_paths=protected_paths)
+                    if isinstance(protected_paths, BatchInputs):
+                        protected_paths.cleanup_once(cache, st)
+                    else:
+                        cleanup_cache(cache, st, protected_paths=protected_paths)
                 out_path, new_bytes, dims = cache_target(cache, digest, out_ext, st, protected_paths, cached_dimensions)
                 work_dir = None if new_bytes else tempfile.TemporaryDirectory(dir=cache)
             except OSError:
@@ -642,10 +669,14 @@ def slim_image(
 
         if work_dir is not None:
             with work_dir as work:
+                if reason := encoding_blocker():
+                    return unchanged(reason)
                 source = real_in
                 if encoder[0] == "cwebp" and not _cwebp_direct(encoder[1], img_format):
                     source = Path(work) / "source.png"
                     run_encoder([sips, "-s", "format", "png", real_in, "--out", os.fspath(source)], deadline)
+                    if reason := preservation_reason(source, "png"):
+                        return unchanged(reason)
                     size = read_dims_fast(source)
                 target = Path(work) / ("result" + out_ext)
                 dims = encode(encoder, source, target, size, edge, quality, deadline, img_format=img_format)
@@ -665,7 +696,7 @@ def slim_image(
                     new_bytes = target.stat().st_size
                 if not has_byte_savings(st.st_size, new_bytes):
                     return unchanged("no_gain")
-                if not _decodable(target, output_format, deadline):
+                if not _decodable(target, output_format, deadline, cache_path=out_path):
                     return unchanged("encode_failed")
                 target.chmod(0o600)
                 if not source_unchanged():
@@ -681,17 +712,20 @@ def slim_image(
                         out_dir = inline_temp_dir
                 if out_dir is not None:
                     out_path, published = _publish_to_output_dir(target, out_dir, in_path, out_ext, digest)
+        if not source_unchanged():
+            if published is not None:
+                _retract_copy(out_path, published)
+            return unchanged("source_changed")
     except PermissionError:
         return unchanged("unsafe_output" if output_dir is not None else "unsafe_cache")
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         return unchanged("timeout")
     except (OSError, ValueError, subprocess.SubprocessError):
         return unchanged("encode_failed")
+    finally:
+        if guard is not None:
+            guard.release()
 
-    if not source_unchanged():
-        if published is not None:
-            _retract_copy(out_path, published)
-        return unchanged("source_changed")
     res = {
         "changed": True,
         "path": str(out_path),
@@ -743,15 +777,18 @@ def batch_slim_images(
     min_bytes=200000,
     no_resize=False,
     recursive=False,
+    jobs=1,
     dry_run=False,
     output_dir=None,
 ):
     """批量处理多个文件或目录，每批最多触发一次缓存清理。"""
+    validate_int_range(jobs, "jobs", min_value=1, max_value=4)
     files = collect_image_inputs(paths, recursive=recursive)
-    protected = BatchInputs(files)
-    results = []
-    for file_path in files:
-        res = slim_image(
+    parallel = jobs > 1 and len(files) > 1 and not dry_run and output_dir is None
+    protected = BatchInputs(files, parallel=parallel)
+
+    def process(file_path):
+        return slim_image(
             file_path,
             max_edge=max_edge,
             quality=quality,
@@ -761,12 +798,41 @@ def batch_slim_images(
             output_dir=output_dir,
             protected_paths=protected,
         )
-        results.append(res)
+
+    if not parallel:
+        return [process(path) for path in files]
+
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    # 最多保留 jobs 个已提交任务，完成一个再补一个，按原索引写回。
+    results = [None] * len(files)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending = {}
+        index = 0
+        while index < len(files) or pending:
+            while index < len(files) and len(pending) < jobs:
+                pending[pool.submit(process, files[index])] = index
+                index += 1
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()
     return results
 
 
-def _ffmpeg_can_encode_webp(executable):
-    """仅在自检时通过管道试编码一帧 2×2 RGB 图，不读写用户文件。"""
+def _ffmpeg_can_encode_webp(executable, deadline=None):
+    """自检与编码共用试编码结果，替换可执行文件后重新探测。"""
+    try:
+        version = source_version(os.stat(executable))
+        timeout = 3 if deadline is None else min(3, deadline - time.monotonic())
+        return timeout > 0.05 and _probe_ffmpeg_webp(executable, version, timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        # 临时错误或预算不足不能影响后续任务。
+        return False
+
+
+@lru_cache(maxsize=4)
+def _probe_ffmpeg_webp(executable, version, timeout):
+    """通过管道试编码一帧 2×2 RGB 图，不读写用户文件。"""
     cmd = [
         executable,
         "-nostdin",
@@ -780,6 +846,10 @@ def _ffmpeg_can_encode_webp(executable):
         "2x2",
         "-i",
         "pipe:0",
+        "-c:v",
+        "libwebp",
+        "-pix_fmt",
+        "bgra",
         "-quality",
         "78",
         "-frames:v",
@@ -789,8 +859,8 @@ def _ffmpeg_can_encode_webp(executable):
         "pipe:1",
     ]
     try:
-        output = subprocess.check_output(cmd, input=bytes(12), stderr=subprocess.DEVNULL, timeout=3)
-    except (OSError, subprocess.SubprocessError):
+        output = subprocess.check_output(cmd, input=bytes(12), stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.CalledProcessError:
         return False
     return output[:4] == b"RIFF" and output[8:12] == b"WEBP"
 
