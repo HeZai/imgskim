@@ -424,6 +424,37 @@ SIX_FRAME_GIF = base64.b64decode(
 
 
 class PreservationTests(IsolatedCase):
+    def test_unavailable_webp_encoder_preserves_transparency_and_matches_preview(self):
+        raw = self.png_bytes
+        transparent = raw[:33] + png_chunk(b"tRNS", struct.pack(">HHH", 16, 128, 240)) + raw[33:]
+        self.local_png.write_bytes(transparent)
+        ffmpeg = self.cwd / "ffmpeg"
+        ffmpeg.write_bytes(b"without libwebp")
+        with (
+            patch.object(imgskim_core, "find_cwebp", return_value=None),
+            patch.object(imgskim_core, "find_ffmpeg", return_value=str(ffmpeg)),
+            patch.object(imgskim_core, "sips_confirms_opaque", return_value=False),
+            patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "ffmpeg")) as probe,
+            patch.object(imgskim_core, "run_encoder") as encoder,
+        ):
+            for sips, reason in (("sips", "transparency"), (None, "no_encoder")):
+                with patch.object(imgskim_core, "find_sips", return_value=sips):
+                    for preview in (True, False):
+                        info = imgskim_core.slim_image(str(self.local_png), dry_run=preview)
+                        self.assertEqual(info.get("reason"), reason)
+                        self.assertFalse(info.get("would_encode"))
+                        self.assertFalse(info["changed"])
+            encoder.assert_not_called()
+            probe.assert_called_once()
+            self.assertIn("libwebp", probe.call_args.args[0])
+            self.assertEqual(self.local_png.read_bytes(), transparent)
+            ffmpeg.write_bytes(b"with libwebp")
+            probe.side_effect = None
+            probe.return_value = b"RIFF\x08\x00\x00\x00WEBPVP8 "
+            with patch.object(imgskim_core, "find_sips", return_value=None):
+                self.assertEqual(imgskim_core.slim_image(str(self.local_png), dry_run=True)["encoder"], "ffmpeg")
+            self.assertEqual(probe.call_count, 2)
+
     def test_low_bit_grayscale_transparency_never_reaches_ffmpeg(self):
         for depth in (1, 2, 4):
             header = struct.pack(">IIBBBBB", 1600, 480, depth, 0, 0, 0, 0)
@@ -437,6 +468,7 @@ class PreservationTests(IsolatedCase):
                     patch.object(imgskim_core, "find_sips", return_value=sips),
                     patch.object(imgskim_core, "sips_confirms_opaque", return_value=False),
                     patch.object(imgskim_core, "find_ffmpeg", return_value="ffmpeg"),
+                    patch.object(imgskim_core, "_ffmpeg_can_encode_webp", return_value=True) as probe,
                     patch.object(imgskim_core, "run_encoder") as encoder,
                 ):
                     self.local_png.write_bytes(raw + png_chunk(b"tRNS", b"\0\0") + data)
@@ -445,6 +477,7 @@ class PreservationTests(IsolatedCase):
                         self.assertEqual(info.get("reason"), "transparency")
                         self.assertFalse(info["changed"])
                     encoder.assert_not_called()
+                    probe.assert_not_called()
                     self.local_png.write_bytes(raw + data)
                     self.assertEqual(imgskim_core.slim_image(str(self.local_png), dry_run=True)["encoder"], "ffmpeg")
 
@@ -512,6 +545,11 @@ class PreservationTests(IsolatedCase):
                 [ffmpeg, "-v", "error", "-i", info["path"], "-vf", "alphaextract", "-f", "rawvideo", "-"]
             )
             self.assertEqual(alpha, bytes(1280 * 144))
+            with patch.object(imgskim_core, "_ffmpeg_can_encode_webp", return_value=False) as probe:
+                cached = imgskim_core.slim_image(str(self.local_png))
+                self.assertTrue(cached["changed"])
+                self.assertEqual(cached["path"], info["path"])
+                probe.assert_not_called()
 
     def test_protected_images_never_reach_external_encoder(self):
         # 这份固定样本的每帧都有一个图形控制扩展。
@@ -751,6 +789,7 @@ class PreservationTests(IsolatedCase):
             patch.object(imgskim_core, "find_sips", return_value=None),
             patch.object(imgskim_core, "find_cwebp", return_value="cwebp"),
             patch.object(imgskim_core, "find_ffmpeg", return_value="ffmpeg"),
+            patch.object(imgskim_core, "_ffmpeg_can_encode_webp", return_value=True),
         ):
             self.assertEqual(imgskim_core.slim_image(str(self.local_png), dry_run=True)["encoder"], "ffmpeg")
 

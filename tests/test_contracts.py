@@ -825,20 +825,26 @@ class ContractAndRegressionTests(IsolatedCase):
                 cache.unlink()
 
     def test_doctor_checks_ffmpeg_webp_output(self):
+        ffmpeg = self.cwd / "ffmpeg"
+        ffmpeg.write_bytes(b"no webp")
         with (
             patch.object(imgskim_core, "find_cwebp", return_value=None),
             patch.object(imgskim_core, "find_sips", return_value=None),
-            patch.object(imgskim_core, "find_ffmpeg", return_value="/fake/ffmpeg"),
+            patch.object(imgskim_core, "find_ffmpeg", return_value=str(ffmpeg)),
         ):
             with patch.object(subprocess, "check_output", return_value=b"") as probe:
                 report = imgskim_core.run_doctor()
                 self.assertFalse(report["encoders"]["ffmpeg"]["available"])
                 self.assertFalse(report["ok"])
                 self.assertIn("webp", probe.call_args.args[0])
+                ffmpeg.write_bytes(b"with webp")
                 probe.return_value = b"RIFF\x08\x00\x00\x00WEBPVP8 "
                 self.assertTrue(imgskim_core.run_doctor()["ok"])
+                ffmpeg.write_bytes(b"timeout")
                 probe.side_effect = subprocess.TimeoutExpired("ffmpeg", 3)
                 self.assertFalse(imgskim_core.run_doctor()["ok"])
+                probe.side_effect = None
+                self.assertTrue(imgskim_core.run_doctor()["ok"])
 
     def test_doctor_reports_missing_hooks_in_json_and_text(self):
         repo = self.root / "incomplete"

@@ -5,6 +5,29 @@
   "source": "Claude Code PostToolUse hook protocol (MCP ImageContent & Anthropic ImageBlock)",
   "cases": [
     {
+      "name": "offload_control_prefixed_data_url_returns_notice",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {"tool_response": [{"type": "image", "source": {"type": "url", "url": "\u0001data:image/webp;base64,UklGRg=="}}]},
+      "expect_first_type": "text"
+    },
+    {
+      "name": "offload_tab_in_scheme_keeps_real_file_reference",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {
+        "tool_response": [
+          {"type": "image", "source": {"type": "url", "url": "da\tta:image/png;base64,{{PNG_B64}}"}},
+          {"type": "image", "source": {"type": "file", "file_id": "file_example"}}
+        ]
+      },
+      "expect_first_type": "text"
+    },
+    {
+      "name": "offload_data_url_in_file_id_returns_notice",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {"tool_response": [{"type": "image", "source": {"type": "file", "file_id": "data:image/png;base64,{{PNG_B64}}"}}]},
+      "expect_first_type": "text"
+    },
+    {
       "name": "offload_invalid_data_url_does_not_return_inline_data",
       "env": {"IMGSKIM_MCP_MODE": "offload"},
       "input": {"tool_response": [{"type": "image", "source": {"type": "url", "url": "data:image/png;base64,INVALID?"}}]},

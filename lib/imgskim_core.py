@@ -573,7 +573,10 @@ def slim_image(
     encoder, err_reason = _select_encoder(img_format)
     if not encoder:
         return unchanged(err_reason)
-    if encoder[0] == "sips" and img_format != "jpeg" and not sips_confirms_opaque(encoder[1], real_in, deadline):
+    needs_alpha = (
+        encoder[0] == "sips" and img_format != "jpeg" and not sips_confirms_opaque(encoder[1], real_in, deadline)
+    )
+    if needs_alpha:
         ffmpeg = find_ffmpeg()
         if not ffmpeg or img_format not in FFMPEG_DEMUXER_BY_FORMAT:
             return unchanged("transparency")
@@ -583,7 +586,17 @@ def slim_image(
 
     out_ext = ".jpg" if encoder[0] == "sips" else ".webp"
 
+    def encoding_blocker():
+        # 已有合格副本只需解码。预览和实际编码才检查当前 FFmpeg 构建能否写入 WebP。
+        if encoder[0] == "ffmpeg" and not _ffmpeg_can_encode_webp(encoder[1], deadline):
+            if deadline - time.monotonic() <= 0.05:
+                return "timeout"
+            return "transparency" if needs_alpha else "no_encoder"
+        return None
+
     if dry_run:
+        if reason := encoding_blocker():
+            return unchanged(reason)
         return {
             "changed": False,
             "dry_run": True,
@@ -656,6 +669,8 @@ def slim_image(
 
         if work_dir is not None:
             with work_dir as work:
+                if reason := encoding_blocker():
+                    return unchanged(reason)
                 source = real_in
                 if encoder[0] == "cwebp" and not _cwebp_direct(encoder[1], img_format):
                     source = Path(work) / "source.png"
@@ -804,8 +819,20 @@ def batch_slim_images(
     return results
 
 
-def _ffmpeg_can_encode_webp(executable):
-    """仅在自检时通过管道试编码一帧 2×2 RGB 图，不读写用户文件。"""
+def _ffmpeg_can_encode_webp(executable, deadline=None):
+    """自检与编码共用试编码结果，替换可执行文件后重新探测。"""
+    try:
+        version = source_version(os.stat(executable))
+        timeout = 3 if deadline is None else min(3, deadline - time.monotonic())
+        return timeout > 0.05 and _probe_ffmpeg_webp(executable, version, timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        # 临时错误或预算不足不能影响后续任务。
+        return False
+
+
+@lru_cache(maxsize=4)
+def _probe_ffmpeg_webp(executable, version, timeout):
+    """通过管道试编码一帧 2×2 RGB 图，不读写用户文件。"""
     cmd = [
         executable,
         "-nostdin",
@@ -832,8 +859,8 @@ def _ffmpeg_can_encode_webp(executable):
         "pipe:1",
     ]
     try:
-        output = subprocess.check_output(cmd, input=bytes(12), stderr=subprocess.DEVNULL, timeout=3)
-    except (OSError, subprocess.SubprocessError):
+        output = subprocess.check_output(cmd, input=bytes(12), stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.CalledProcessError:
         return False
     return output[:4] == b"RIFF" and output[8:12] == b"WEBP"
 

@@ -117,6 +117,8 @@ imgskim --doctor codex --home-dir ./sandbox
 | `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | 缺少 `cwebp` 时，仅将确认不含透明通道的图片转为 JPEG。否则对下列支持的格式尝试用 FFmpeg 的 `libwebp` 编码，失败时保留原图。 |
 | `ffmpeg`（Linux/macOS 回退） | `.webp` | PNG、JPEG、WebP、GIF、BMP、TIFF | 先校验图片头魔数，再以 `-nostdin -protocol_whitelist file` 和显式图片解复用器调用，仅允许本地图片输入。 |
 
+选择 FFmpeg 时，`--dry-run` 和实际编码使用与 `--doctor` 相同的 WebP 试编码检查。若构建缺少 `libwebp`，且 `sips` 无法确认图片不含透明通道，保留原图并返回 `transparency`。只有 FFmpeg 可选时返回 `no_encoder`。已有合格缓存副本仍可复用。
+
 > **Linux 说明**　Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP，具备 WebP 编码能力的 `ffmpeg` 可补充处理 GIF/BMP/TIFF。HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
 
 ## CLI 常用用法
@@ -200,7 +202,9 @@ Claude Read 根据实际载荷大小和图片头中的像素尺寸快速跳过�
 
 统计只在开启后本地累计，更新与重置使用同一把锁。仅接受完整、有效的原有聚合格式。遇到同名异构文件、链接或不安全目录时保留原文件、提示冲突，可改用独立私有目录。`--stats` 和 `--reset-stats` 发生冲突时返回非零状态。统计不保存路径、图片或云端费用。调试默认关闭，仅向 stderr 写事件、原因、路径短摘要等，不打印文件名、URI 或异常 MIME 内容。
 
-两种模式均保留远程 URL 和文件 ID 引用，不下载远端图片。`offload` 将 `source.url` 中的 `data:image/…;base64,…` 作为内联图片落盘，解析或写入失败时仅返回脱敏提示。`shrink` 原样保留 URL。无源路径的 MCP 内联图片使用普通档，临时目录名不会触发细节档。
+两种模式均不下载远端图片。`shrink` 原样保留 URL 和文件 ID。`offload` 只透传明确的 HTTP(S) 引用和正常文件 ID，将 `source.url` 中的 `data:image/…;base64,…` 作为内联图片落盘。引用字段冲突、文件 ID 夹带 data URL、解析或写入失败时仅返回脱敏提示。无源路径的 MCP 内联图片使用普通档，临时目录名不会触发细节档。
+
+`offload` 在判断压缩阈值和严格解码前移除 Base64 载荷中的 ASCII 空白，可接受按 76 列换行的内容。其他非法字符仍会导致解码失败。
 
 MCP 原生图片无论直接放在列表中，还是放在对象的 `content` 中，都会按原顺序保留同批的 `audio`、`resource` 和 `resource_link`。混合响应中出现未知块类型时，`shrink` 放弃整批改写，`offload` 将未知块替换为文字提示并继续逐张保存。
 

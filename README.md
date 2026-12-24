@@ -117,6 +117,8 @@ Each agent supports a different upstream hook protocol. `imgskim` aligns strictl
 | `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Without `cwebp`, JPEG conversion requires confirmed opacity. Otherwise imgskim tries FFmpeg with `libwebp` for the formats listed below and keeps the original if conversion fails. |
 | `ffmpeg` (Linux/macOS fallback) | `.webp` | PNG, JPEG, WebP, GIF, BMP, TIFF | Invoked with `-nostdin -protocol_whitelist file` and explicit image demuxers after magic-byte header validation. |
 
+When FFmpeg is selected, previews and new encodes use the same WebP probe as `--doctor`. If the build lacks `libwebp` and `sips` cannot confirm opacity, imgskim keeps the original and reports `transparency`. If FFmpeg is the only option, it reports `no_encoder`. Valid cached copies remain reusable.
+
 > **Linux**　`cwebp` handles PNG/JPEG/WebP directly. An `ffmpeg` build with WebP encoding can also handle GIF/BMP/TIFF. HEIC/HEIF on Linux without `sips` safely returns `reason: "unsupported_format"` without touching the original file.
 
 ## CLI Usage
@@ -202,7 +204,9 @@ Claude Read checks the actual payload length and pixel dimensions in the image h
 
 Collection is opt-in. Updates and resets share a lock. Complete, valid legacy aggregates are accepted. Conflicting files, links and unsafe directories are preserved with a warning. Choose a dedicated private directory to resolve a conflict. Both `--stats` and `--reset-stats` exit nonzero on conflicts. Stats store no paths, images or cloud costs. Debugging is off by default. Events, reasons and short path digests go to stderr without filenames, URIs or arbitrary MIME values.
 
-Both modes preserve remote URLs and file IDs without fetching remote content. In `offload` mode, imgskim saves `data:image/…;base64,…` URLs in `source.url` as inline images. If parsing or writing fails, it returns only a redacted notice. The `shrink` mode leaves URLs intact. Inline MCP images use the normal tier regardless of temporary directory names.
+Neither mode fetches remote images. The `shrink` mode leaves URLs and file IDs intact. The `offload` mode passes through only HTTP(S) references and ordinary file IDs. It saves `data:image/…;base64,…` URLs in `source.url` as inline images. Conflicting references, data URLs in file IDs, parse errors and write failures produce only a redacted notice. Inline MCP images use the normal tier regardless of temporary directory names.
+
+The `offload` mode strips ASCII whitespace from Base64 payloads before applying the compression threshold and decoding. This accepts lines wrapped at 76 columns. Strict decoding still rejects other invalid characters.
 
 Native MCP images can appear in a list or in an object's `content` array. Both forms preserve `audio`, `resource` and `resource_link` blocks in their original order. For mixed responses with unknown block types, `shrink` skips the entire rewrite. `offload` replaces unknown blocks with text notices and continues saving images.
 

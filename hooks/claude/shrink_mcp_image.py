@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ OUTPUT_KEY = "updatedMCPToolOutput" if is_truthy_env("IMGSKIM_MCP_LEGACY_OUTPUT"
 # Claude 的 tool_result 与 MCP 原生 CallToolResult 都可能包含非图片块。
 CLAUDE_BLOCK_TYPES = ("text", "image", "document", "search_result", "tool_reference", "browser_state")
 MCP_BLOCK_TYPES = ("text", "image", "audio", "resource", "resource_link")
+_BASE64_WHITESPACE = str.maketrans("", "", " \t\r\n\v\f")
 
 
 def offload(data, mime, cache=None):
@@ -60,13 +62,20 @@ def _is_inline_image(block):
     if not isinstance(block, dict) or block.get("type") != "image":
         return False
     source = block.get("source")
-    if isinstance(source, dict) and "data" not in source and "data" not in block:
-        kind = source.get("type")
-        key = "url" if kind == "url" else "file_id" if kind == "file" else None
-        if key and isinstance(source.get(key), str) and source[key].strip():
-            # data: 的图片字节就在 URL 内，offload 不能把它当作远程引用透传。
-            return MODE == "offload" and kind == "url" and source[key].lstrip()[:5].lower() == "data:"
-    return True
+    if not isinstance(source, dict) or "data" in source or "data" in block:
+        return True
+    kind = source.get("type")
+    if kind not in ("file", "url"):
+        return True
+    value = source.get("file_id" if kind == "file" else "url")
+    if not isinstance(value, str) or not value.strip():
+        return True
+    if MODE != "offload":
+        return False
+    # 只豁免单一、明确的引用。URL 解析器可能忽略协议名中的制表符或开头的控制字符。
+    if kind == "file":
+        return "url" in source or not value.isprintable() or "data:" in value.lower()
+    return "file_id" in source or not re.fullmatch(r"(?ai:https?)://[^\s/?#\\][^\s\\]*", value)
 
 
 def _notice(block, message):
@@ -93,13 +102,18 @@ def _process_image(block, no_resize, deadline, offload_cache, offload_cache_erro
     mime_key = "media_type" if anthropic else "mimeType"
     b64 = image.get("data")
     mime = image.get(mime_key)
+    if MODE == "offload" and isinstance(source, dict) and "url" in source and "file_id" in source:
+        return _notice(block, "图片引用冲突，无法落盘")
     if MODE == "offload" and isinstance(source, dict) and source.get("type") == "url":
         url = source.get("url")
-        header, _, b64 = url.strip().partition(",") if isinstance(url, str) else ("", "", "")
+        header, _, b64 = url.lstrip().partition(",") if isinstance(url, str) else ("", "", "")
         header = header.lower()
         if not header.startswith("data:image/") or not header.endswith(";base64") or not b64:
             return _notice(block, "图片 data URL 无效，无法落盘")
         mime = header[5:].split(";", 1)[0]
+    if MODE == "offload" and isinstance(b64, str):
+        # 折行不计入压缩阈值，其他非法字符仍由严格解码拒绝。
+        b64 = b64.translate(_BASE64_WHITESPACE)
     if not isinstance(b64, str) or not b64:
         return _notice(block, "缺少图片数据，无法落盘") if MODE == "offload" else block
 

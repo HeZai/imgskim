@@ -5,6 +5,41 @@
   "source": "Claude Code PostToolUse hook protocol (Read tool image response)",
   "cases": [
     {
+      "name": "wide_webp_with_small_size_and_only_display_dimensions",
+      "requires_webp": true,
+      "input": {
+        "tool_input": {"file_path": "screen.webp"},
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/webp",
+            "base64": "{{WIDE_WEBP_B64}}",
+            "originalSize": 6640,
+            "dimensions": {"displayWidth": 640, "displayHeight": 360}
+          }
+        }
+      },
+      "expect_mime": "image/webp",
+      "expect_dimensions": {"originalWidth": 2560, "originalHeight": 1440, "displayWidth": 1280, "displayHeight": 720}
+    },
+    {
+      "name": "wide_webp_without_size_and_only_display_dimensions",
+      "requires_webp": true,
+      "input": {
+        "tool_input": {"file_path": "screen.webp"},
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/webp",
+            "base64": "{{WIDE_WEBP_B64}}",
+            "dimensions": {"displayWidth": 640, "displayHeight": 360}
+          }
+        }
+      },
+      "expect_mime": "image/webp",
+      "expect_dimensions": {"originalWidth": 2560, "originalHeight": 1440, "displayWidth": 1280, "displayHeight": 720}
+    },
+    {
       "name": "small_webp_with_conflicting_size_and_display_dimensions",
       "requires_webp": true,
       "input": {

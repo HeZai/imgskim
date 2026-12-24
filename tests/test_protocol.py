@@ -54,6 +54,60 @@ class ProtocolTests(IsolatedCase):
             self.assertNotIn("SECRET", proc.stdout)
             self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"][0]["type"], "text")
 
+    def test_offload_redacts_disguised_and_conflicting_references(self):
+        data = b64(make_png(32, 16))
+        url = "data:image/png;base64," + data
+        sources = [
+            {"type": "url", "url": "\x01" + url},
+            {"type": "url", "url": "da\tta" + url[4:]},
+            {"type": "url", "url": "da\r\nta" + url[4:]},
+            {"type": "file", "file_id": url},
+            {"type": "file", "file_id": "da\tta" + url[4:]},
+            {"type": "file", "file_id": "file_ok", "url": url},
+            {"type": "url", "url": "https://example.invalid/x", "file_id": url},
+            {"type": "url", "url": url, "file_id": "file_ok"},
+            {"type": "url", "url": "file:///tmp/image.png"},
+        ]
+        images = [{"type": "image", "source": source} for source in sources]
+        native = {"type": "image", "mimeType": "image/png", "data": data}
+        refs = [
+            {"type": "image", "source": {"type": "url", "url": "HTTP://example.invalid/a?b=1"}},
+            {"type": "image", "source": {"type": "file", "file_id": "file_example"}},
+        ]
+        for blocks in ([images[0]], [*images, native, *refs]):
+            payload = {"tool_response": blocks}
+            proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload")
+            self.assertTrue(proc.stdout)
+            self.assertNotIn(data, proc.stdout + proc.stderr)
+            updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+            for block in updated[: len(images)]:
+                self.assertEqual(block["type"], "text")
+                self.assertIn("无法落盘", block["text"])
+            if len(blocks) > 1:
+                self.assertIn("已保存至", updated[len(images)]["text"])
+                self.assertEqual(updated[-2:], refs)
+
+    def test_offload_accepts_folded_base64_before_threshold_and_rejects_other_characters(self):
+        raw = make_png(320, 100)
+        data = b64(raw)
+        folded = "\r\n".join(data[i : i + 76] for i in range(0, len(data), 76))
+        images = [
+            {"type": "image", "source": {"type": "url", "url": "data:image/png;base64," + folded}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": folded}},
+            {"type": "image", "mimeType": "image/png", "data": folded},
+        ]
+        invalid = [dict(images[-1], data=folded + suffix) for suffix in ("?", "\x01", "\u00a0")]
+        payload = {"tool_response": [*images, *invalid, dict(images[-1], data=" \t\r\n")]}
+        proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MODE="offload", IMGSKIM_MCP_MIN_B64=str(len(data) + 1))
+        updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+        for block in updated[:3]:
+            self.assertIn("已保存至", block["text"])
+            self.assertEqual(Path(block["text"].split("至 ")[1][:-1]).read_bytes(), raw)
+        for block in updated[3:]:
+            self.assertIn("无法落盘", block["text"])
+        self.assertNotIn(data[:76], proc.stdout + proc.stderr)
+        self.assertFalse(invoke_script(MCP, payload=payload, IMGSKIM_MCP_MIN_B64="0").stdout)
+
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_mcp_ignores_temporary_directory_keywords(self):
         block = {"type": "image", "mimeType": "image/png", "data": b64(self.png_bytes)}

@@ -151,7 +151,7 @@ def main(argv=None):
         "--jobs",
         type=_ranged_int(1, 4),
         default=1,
-        help="批量写入私有缓存时的并发数（1–4，默认 1）。单文件、预览和 --output-dir 保持串行",
+        help="Parallel jobs for private cache batches (1-4, default: 1). Single files, --dry-run and --output-dir run serially",
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without writing files")
     parser.add_argument("--output-dir", default=None, help="Write compressed copies to a safe directory")
