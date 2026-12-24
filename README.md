@@ -114,7 +114,7 @@ Each agent supports a different upstream hook protocol. `imgskim` aligns strictl
 | Encoder | Output | Directly Supported Input Formats | Notes |
 | :--- | :--- | :--- | :--- |
 | `cwebp` (recommended) | `.webp` | PNG, JPEG, WebP, TIFF (build-dependent) | Install via `brew install webp` or `apt install webp`. On macOS, `sips` decodes TIFF when `cwebp` lacks TIFF support. |
-| `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Without `cwebp`, JPEG conversion requires a confirmed opaque input. An alpha channel or a failed check keeps the original (`transparency`). |
+| `sips` (macOS built-in) | `.jpg` (or PNG pre-decode for `cwebp`) | PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, HEIF | Without `cwebp`, JPEG conversion requires confirmed opacity. Otherwise imgskim tries FFmpeg with `libwebp` for the formats listed below and keeps the original if conversion fails. |
 | `ffmpeg` (Linux/macOS fallback) | `.webp` | PNG, JPEG, WebP, GIF, BMP, TIFF | Invoked with `-nostdin -protocol_whitelist file` and explicit image demuxers after magic-byte header validation. |
 
 > **Linux**　`cwebp` handles PNG/JPEG/WebP directly. An `ffmpeg` build with WebP encoding can also handle GIF/BMP/TIFF. HEIC/HEIF on Linux without `sips` safely returns `reason: "unsupported_format"` without touching the original file.
@@ -128,6 +128,7 @@ imgskim screenshot.png --json
 
 # Batch files or directories with preview or safe output directory
 imgskim ./screenshots --recursive --dry-run --json
+imgskim ./screenshots --recursive --jobs 4 --json
 imgskim ./screenshots --output-dir ./slim-out
 
 # Diagnostics & cache management
@@ -143,6 +144,10 @@ imgskim --stats
 imgskim --reset-stats --dry-run
 imgskim --reset-stats
 ```
+
+`--jobs` accepts 1 to 4 and defaults to 1. Batch jobs writing to the private cache can run in parallel and return results in input order. Single files, `--dry-run` and `--output-dir` stay serial. Within a batch, jobs sharing a cache key wait for the previous job to publish or retract its copy before checking the cache. MCP concurrency is independent.
+
+To compare `--jobs 1` and `--jobs 4`, use the same machine, input directory and encoder. Give each cold run a fresh empty `IMGSKIM_CACHE_DIR`. For warm runs, populate the directory once and reuse it. Compare median times over seven runs and check output order, dimensions and file contents. Serial processing can be faster when most images are cached.
 
 ### When imgskim keeps the original
 
@@ -167,6 +172,10 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 
 For supported file extensions, the detected file format determines encoder selection and the small-image check. JPEG, PNG, WebP and TIFF images with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged images remain eligible. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
 
+HEIC/HEIF sequences and images with rotation or mirroring keep the original. Intermediate PNGs from `sips` also undergo orientation and animation checks. When using FFmpeg, imgskim keeps the original 1-, 2- or 4-bit grayscale PNG if it contains a `tRNS` transparency key and reports `transparency`.
+
+Claude Read checks the actual payload length and pixel dimensions in the image header before skipping a small JPEG or WebP. If the first 768 bytes do not reveal the dimensions, it runs the full processing pipeline.
+
 ## Configuration & Bypass
 
 - **Per-file bypass:** include `.orig.` in the filename (e.g. `frame.orig.png`), including symlink targets.
@@ -181,7 +190,7 @@ For supported file extensions, the detected file format determines encoder selec
 | `IMGSKIM_AGY_MEDIUM_KEYWORDS` | *(default list)* | Independent override for AGY `medium` keywords |
 | `IMGSKIM_EXTRA_KEYWORDS` | *(empty)* | Extra keywords added to both detail tier & AGY `medium` |
 | `IMGSKIM_BYPASS` | `0` | Set to `1` to temporarily bypass compression across CLI & hooks |
-| `IMGSKIM_MCP_MODE` | `shrink` | Set `offload` to save each MCP image to a private file (`0600`) |
+| `IMGSKIM_MCP_MODE` | `shrink` | Set `offload` to save each inline MCP image to a private file (`0600`) |
 | `IMGSKIM_MCP_MIN_B64` | `180000` | Inclusive per-image Base64 character threshold. JPEG and WebP have no additional byte threshold. The 5% savings rule still applies. Saving files is independent of this threshold. |
 | `IMGSKIM_MCP_LEGACY_OUTPUT` | `0` | Set to `1` on older Claude Code clients such as 2.1.120 to emit only [`updatedMCPToolOutput`](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) for MCP. Read is unaffected. |
 | `IMGSKIM_MCP_CONCURRENCY` | `4` | Max concurrent workers (`1..8`) for multi-image MCP responses |
@@ -192,6 +201,8 @@ For supported file extensions, the detected file format determines encoder selec
 | `IMGSKIM_STATS_DIR` | Private cache directory | Exact directory for `stats.json` and `.stats.lock` |
 
 Collection is opt-in. Updates and resets share a lock. Complete, valid legacy aggregates are accepted. Conflicting files, links and unsafe directories are preserved with a warning. Choose a dedicated private directory to resolve a conflict. Both `--stats` and `--reset-stats` exit nonzero on conflicts. Stats store no paths, images or cloud costs. Debugging is off by default. Events, reasons and short path digests go to stderr without filenames, URIs or arbitrary MIME values.
+
+Both modes preserve remote URLs and file IDs without fetching remote content. In `offload` mode, imgskim saves `data:image/…;base64,…` URLs in `source.url` as inline images. If parsing or writing fails, it returns only a redacted notice. The `shrink` mode leaves URLs intact. Inline MCP images use the normal tier regardless of temporary directory names.
 
 Native MCP images can appear in a list or in an object's `content` array. Both forms preserve `audio`, `resource` and `resource_link` blocks in their original order. For mixed responses with unknown block types, `shrink` skips the entire rewrite. `offload` replaces unknown blocks with text notices and continues saving images.
 
@@ -212,6 +223,8 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 ## Cache Cleanup
 
 The CLI and Codex key local copies by path, content digest, dimensions, quality, resizing policy and encoder. Replacing a file without changing size or timestamps still invalidates the old copy. If a source change is detected during processing, the original path is returned. Both cache hits and fresh candidates must pass format, decoding, dimension and savings checks. A damaged entry is rebuilt within the existing budget or the input is kept.
+
+The private cache keeps up to 256 verification records in `.verified-v1`. Each record stores only a combined digest of the cache filename, encoded bytes, format, decoder identity and file metadata, and verification policy. Switching decoders triggers a fresh decode. An exact match reuses the previous decode after checking the bytes, format, orientation, dimensions and savings. Missing records and unavailable indexes trigger a full decode. Outputs from external CLIs always undergo a fresh decode.
 
 By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
 

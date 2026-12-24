@@ -23,7 +23,7 @@ jobs:
       ci_run_id: ${{ steps.ci.outputs.ci_run_id }}
       ci_attempt: ${{ steps.ci.outputs.ci_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -65,7 +65,7 @@ jobs:
     env:
       RELEASE_SHA: ${{ needs.verify.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false

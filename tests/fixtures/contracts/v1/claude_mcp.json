@@ -5,6 +5,46 @@
   "source": "Claude Code PostToolUse hook protocol (MCP ImageContent & Anthropic ImageBlock)",
   "cases": [
     {
+      "name": "offload_invalid_data_url_does_not_return_inline_data",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {"tool_response": [{"type": "image", "source": {"type": "url", "url": "data:image/png;base64,INVALID?"}}]},
+      "expect_first_type": "text"
+    },
+    {
+      "name": "offload_data_url_keeps_remote_sibling",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {
+        "tool_response": [
+          {"type": "image", "source": {"type": "url", "url": "data:image/png;base64,{{PNG_B64}}"}},
+          {"type": "image", "source": {"type": "url", "url": "https://example.invalid/remote.png"}}
+        ]
+      },
+      "expect_first_type": "text"
+    },
+    {
+      "name": "text_only_response_does_not_rewrite",
+      "input": {"tool_response": [{"type": "text", "text": "说明"}]},
+      "expect_empty": true
+    },
+    {
+      "name": "offload_preserves_references_beside_inline_image",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {
+        "tool_response": [
+          {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "{{PNG_B64}}"}},
+          {"type": "image", "source": {"type": "url", "url": "https://example.invalid/image.png"}},
+          {"type": "image", "source": {"type": "file", "file_id": "file_example"}, "cache_control": {"type": "ephemeral"}}
+        ]
+      },
+      "expect_first_type": "text"
+    },
+    {
+      "name": "offload_missing_reference_returns_safe_notice",
+      "env": {"IMGSKIM_MCP_MODE": "offload"},
+      "input": {"tool_response": [{"type": "image", "source": {"type": "url", "url": ""}}]},
+      "expect_first_type": "text"
+    },
+    {
       "name": "native_mcp_list_shrinks_image_and_preserves_other_blocks",
       "requires_webp": true,
       "input": {

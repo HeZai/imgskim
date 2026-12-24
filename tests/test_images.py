@@ -7,6 +7,7 @@ import random
 import struct
 import subprocess
 import sys
+import threading
 import unittest
 import zlib
 from pathlib import Path
@@ -30,6 +31,141 @@ from test_contracts import (
 
 @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
 class ImageCacheTests(IsolatedCase):
+    def test_parallel_alias_cannot_retract_another_result(self):
+        alias = self.cwd / "alias.png"
+        alias.symlink_to(self.local_png)
+        other = self.cwd / "other.png"
+        other.write_bytes(make_png(32, 16))
+        digest = imgskim_core._source_digest
+        replace = os.replace
+        ready = threading.Barrier(2, timeout=5)
+        published = []
+
+        def synchronized_digest(path, deadline):
+            value = digest(path, deadline)
+            if Path(path) == self.local_png:
+                ready.wait()
+            return value
+
+        def publish(src, dst):
+            replace(src, dst)
+            if Path(dst).name.startswith("skim-"):
+                published.append(dst)
+                if len(published) == 2:
+                    alias.unlink()
+                    alias.symlink_to(other)
+
+        with patch.object(imgskim_core, "_source_digest", synchronized_digest), patch("os.replace", publish):
+            results = imgskim_core.batch_slim_images([self.local_png, alias], jobs=2)
+        self.assertTrue(results[0]["changed"])
+        self.assertTrue(Path(results[0]["path"]).is_file())
+        self.assertEqual(results[1]["path"], results[0]["path"])
+        self.assertEqual(len(published), 1)
+
+    def test_verified_copy_must_be_rechecked_after_decoder_change(self):
+        first = imgskim_core.slim_image(str(self.local_png))
+        self.assertTrue(first["changed"])
+        with (
+            patch.object(imgskim_core, "_select_decoder", return_value=("dwebp", sys.executable)),
+            patch.object(imgskim_core, "_decode_image", return_value=False) as decode,
+        ):
+            again = imgskim_core.slim_image(str(self.local_png))
+        self.assertTrue(decode.called)
+        self.assertFalse(again["changed"])
+
+    def test_verified_cache_avoids_decoder_until_bytes_change(self):
+        first = self.cli()
+        cached = Path(first["path"])
+        raw = cached.read_bytes()
+        with patch.object(imgskim_core, "run_encoder", wraps=imgskim_core.run_encoder) as commands:
+            self.assertEqual(imgskim_core.slim_image(str(self.local_png))["path"], str(cached))
+            commands.assert_not_called()
+            stamp = cached.stat().st_mtime_ns
+            cached.write_bytes(raw[:30] + bytes(len(raw) - 30))
+            os.utime(cached, ns=(stamp, stamp))
+            repaired = imgskim_core.slim_image(str(self.local_png))
+            self.assertTrue(commands.called)
+            self.assertEqual(Path(repaired["path"]).read_bytes(), raw)
+
+    def test_cache_index_conflicts_revalidate_without_overwriting(self):
+        cached = Path(self.cli()["path"])
+        index = cached.parent / ".verified-v1"
+        index.unlink()
+        other = self.cwd / "notes"
+        other.write_bytes(b"untouched")
+        index.symlink_to(other)
+        for kind in ("symlink", "hardlink", "foreign"):
+            with self.subTest(kind=kind), patch.object(imgskim_core, "_decode_image", return_value=True) as decode:
+                self.assertEqual(imgskim_core.slim_image(str(self.local_png))["path"], str(cached))
+                decode.assert_called_once()
+                self.assertEqual(index.read_bytes(), b"untouched")
+                self.assertEqual(other.read_bytes(), b"untouched")
+            if kind == "symlink":
+                index.unlink()
+                os.link(other, index)
+            elif kind == "hardlink":
+                index.unlink()
+                index.write_bytes(b"untouched")
+                index.chmod(0o600)
+
+    def test_batch_jobs_preserve_order_and_cache_inputs(self):
+        for jobs in ("0", "5", "2.5"):
+            self.assertEqual(invoke_script(CLI, self.local_png, "--jobs", jobs, check=False).returncode, 2)
+        self.assertFalse(self.cache_dir.exists())
+        second = self.cwd / "second.png"
+        second.write_bytes(make_png(800, 600))
+        inputs = [self.cwd / "missing.png", self.local_png, second, self.local_png]
+        preview = json.loads(invoke_script(CLI, *inputs, "--jobs", "4", "--dry-run", "--json").stdout)
+        self.assertEqual(preview["count"], len(inputs))
+        self.assertFalse(self.cache_dir.exists())
+        serial = json.loads(invoke_script(CLI, *inputs, "--json").stdout)
+        for jobs in ("1", "2", "4"):
+            args = (*inputs, "--jobs", jobs)
+            self.assertEqual(json.loads(invoke_script(CLI, *args, "--json").stdout), serial)
+            self.assertEqual(invoke_script(CLI, *args).stdout.splitlines(), [r["path"] for r in serial["results"]])
+        cached = Path(serial["results"][1]["path"])
+        alias = self.cwd / "hardlink.webp"
+        os.link(cached, alias)
+        link = self.cwd / "softlink.webp"
+        link.symlink_to(cached)
+        cached.write_bytes(self.png_bytes)
+        os.utime(cached, (1, 1))
+        with patch.dict(os.environ, IMGSKIM_CACHE_CLEANUP="1"):
+            result = imgskim_core.batch_slim_images([*inputs, alias, link], jobs=4)
+        self.assertNotEqual(result[1]["path"], str(cached))
+        self.assertTrue(cached.samefile(alias))
+        self.assertEqual(link.read_bytes(), self.png_bytes)
+
+    def test_batch_has_bounded_parallelism_and_serial_export(self):
+        first_ready = threading.Event()
+        second_ready = threading.Event()
+        guard = threading.Lock()
+        active = peak = 0
+
+        def slow(path, **options):
+            nonlocal active, peak
+            with guard:
+                active += 1
+                peak = max(peak, active)
+            if path == "0.png":
+                first_ready.set()
+                self.assertTrue(second_ready.wait(5))
+            elif path == "1.png":
+                self.assertTrue(first_ready.wait(5))
+                second_ready.set()
+            with guard:
+                active -= 1
+            return path
+
+        files = [f"{i}.png" for i in range(10)]
+        with patch.object(imgskim_core, "slim_image", side_effect=slow):
+            self.assertEqual(imgskim_core.batch_slim_images(files, jobs=2), files)
+            self.assertEqual(peak, 2)
+            for options in ({"dry_run": True}, {"output_dir": self.cwd}, {}):
+                peak = 0
+                self.assertEqual(imgskim_core.batch_slim_images(files, jobs=4 if options else 1, **options), files)
+                self.assertEqual(peak, 1)
+
     def cli(self, *args, **env):
         return json.loads(invoke_script(CLI, self.local_png, *args, "--json", **env).stdout)
 
@@ -146,6 +282,14 @@ class ImageCacheTests(IsolatedCase):
             good = cache.read_bytes()
             damaged = good[: len(good) // 2] + b"\xff\xd9"
             cache.write_bytes(damaged)
+            # 固定模拟宽松的 sips 接受截断扫描，即使系统版本更严格也要验证切换行为。
+            with (
+                patch.object(imgskim_core, "find_ffmpeg", return_value=None),
+                patch.object(imgskim_core, "_decode_image", return_value=True) as decode,
+            ):
+                accepted = imgskim_core.slim_image(str(self.local_png))
+                self.assertEqual(accepted["new_bytes"], len(damaged))
+                decode.assert_called_once()
             repair = imgskim_core.slim_image(str(self.local_png))
             self.assertTrue(repair["changed"])
             self.assertGreater(Path(repair["path"]).stat().st_size, len(damaged))
@@ -280,6 +424,95 @@ SIX_FRAME_GIF = base64.b64decode(
 
 
 class PreservationTests(IsolatedCase):
+    def test_low_bit_grayscale_transparency_never_reaches_ffmpeg(self):
+        for depth in (1, 2, 4):
+            header = struct.pack(">IIBBBBB", 1600, 480, depth, 0, 0, 0, 0)
+            row = b"\0" + bytes(100 * depth) + b"\xff" * (100 * depth)
+            raw = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
+            data = png_chunk(b"IDAT", zlib.compress(row * 480, 0)) + png_chunk(b"IEND", b"")
+            for sips in ("sips", None):
+                with (
+                    self.subTest(depth=depth, sips=sips),
+                    patch.object(imgskim_core, "find_cwebp", return_value=None),
+                    patch.object(imgskim_core, "find_sips", return_value=sips),
+                    patch.object(imgskim_core, "sips_confirms_opaque", return_value=False),
+                    patch.object(imgskim_core, "find_ffmpeg", return_value="ffmpeg"),
+                    patch.object(imgskim_core, "run_encoder") as encoder,
+                ):
+                    self.local_png.write_bytes(raw + png_chunk(b"tRNS", b"\0\0") + data)
+                    for preview in (True, False):
+                        info = imgskim_core.slim_image(str(self.local_png), dry_run=preview)
+                        self.assertEqual(info.get("reason"), "transparency")
+                        self.assertFalse(info["changed"])
+                    encoder.assert_not_called()
+                    self.local_png.write_bytes(raw + data)
+                    self.assertEqual(imgskim_core.slim_image(str(self.local_png), dry_run=True)["encoder"], "ffmpeg")
+
+    def test_heif_checks_container_before_cache_or_external_encoder(self):
+        def box(name, data):
+            return struct.pack(">I4s", 8 + len(data), name) + data
+
+        def heif(brand, properties, extra=b""):
+            ftyp = box(b"ftyp", brand + bytes(4) + b"mif1")
+            iprp = box(b"iprp", box(b"ipco", properties))
+            return ftyp + box(b"meta", bytes(4) + iprp) + extra + box(b"mdat", b"irot")
+
+        path = self.cwd / "input.heic"
+        upright = heif(b"heic", box(b"irot", b"\0"))
+        path.write_bytes(upright)
+        self.assertIsNone(imgskim_core.preservation_reason(path, "heif"))
+        for raw, reason in (
+            (heif(b"msf1", b""), "animated"),
+            (heif(b"heic", b"", box(b"moov", b"")), "animated"),
+            (heif(b"heic", box(b"irot", b"\3")), "exif_orientation"),
+            (heif(b"heic", box(b"imir", b"\0")), "exif_orientation"),
+            (upright[:-2], "invalid_animation"),
+        ):
+            path.write_bytes(raw)
+            with self.subTest(reason=reason), patch.object(imgskim_core, "read_dims", return_value=(32, 16)):
+                self.assertEqual(imgskim_core.slim_image(str(path), no_resize=True)["reason"], reason)
+                with patch.object(imgskim_hook, "_run_external_imgskim") as external:
+                    self.assertIsNone(imgskim_hook.run_imgskim(str(path), "--no-resize"))
+                    external.assert_not_called()
+
+    def test_rotated_predecoded_png_never_reaches_cwebp(self):
+        def predecode(cmd, deadline):
+            png = make_png(32, 16)
+            Path(cmd[-1]).write_bytes(png[:33] + png_chunk(b"eXIf", exif_directory(6)) + png[33:])
+
+        source = self.cwd / "input.heic"
+        source.write_bytes(b"\0\0\0\x14ftypheic\0\0\0\0mif1\0\0\0\x0cmeta\0\0\0\0")
+        with (
+            patch.object(imgskim_core, "read_dims", return_value=(32, 16)),
+            patch.object(imgskim_core, "find_sips", return_value="sips"),
+            patch.object(imgskim_core, "find_cwebp", return_value="cwebp"),
+            patch.object(imgskim_core, "run_encoder", side_effect=predecode) as commands,
+        ):
+            info = imgskim_core.slim_image(str(source))
+        self.assertEqual(info["reason"], "exif_orientation")
+        commands.assert_called_once()
+        self.assertFalse(list(self.cache_dir.rglob("skim-*")))
+
+    def test_ffmpeg_preserves_alpha_when_sips_would_discard_it(self):
+        ffmpeg = imgskim_core.find_ffmpeg()
+        if not ffmpeg or not imgskim_core._ffmpeg_can_encode_webp(ffmpeg):
+            self.skipTest("需要支持 libwebp 的 FFmpeg")
+        raw = self.png_bytes
+        transparent = raw[:33] + png_chunk(b"tRNS", struct.pack(">HHH", 16, 128, 240)) + raw[33:]
+        self.local_png.write_bytes(transparent)
+        with (
+            patch.object(imgskim_core, "find_cwebp", return_value=None),
+            patch.object(imgskim_core, "find_sips", return_value="sips"),
+            patch.object(imgskim_core, "sips_confirms_opaque", return_value=False),
+        ):
+            for preview in (True, False):
+                info = imgskim_core.slim_image(str(self.local_png), dry_run=preview)
+                self.assertEqual(info.get("encoder"), "ffmpeg")
+            alpha = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", info["path"], "-vf", "alphaextract", "-f", "rawvideo", "-"]
+            )
+            self.assertEqual(alpha, bytes(1280 * 144))
+
     def test_protected_images_never_reach_external_encoder(self):
         # 这份固定样本的每帧都有一个图形控制扩展。
         self.assertEqual(SIX_FRAME_GIF.count(b"\x21\xf9\x04"), 6)
@@ -481,7 +714,10 @@ class PreservationTests(IsolatedCase):
         # 真彩 PNG 用 tRNS 指定透明色，不含独立 alpha 通道。
         transparent = raw[:33] + png_chunk(b"tRNS", struct.pack(">HHH", 16, 128, 240)) + raw[33:]
         self.local_png.write_bytes(transparent)
-        with patch.object(imgskim_core, "find_cwebp", return_value=None):
+        with (
+            patch.object(imgskim_core, "find_cwebp", return_value=None),
+            patch.object(imgskim_core, "find_ffmpeg", return_value=None),
+        ):
             for preview in (True, False):
                 info = imgskim_core.slim_image(str(self.local_png), dry_run=preview)
                 self.assertEqual(info.get("reason"), "transparency")

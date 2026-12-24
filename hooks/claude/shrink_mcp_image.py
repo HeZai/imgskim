@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """Claude Code PostToolUse Hook：压缩 MCP 图片或将其保存为私有文件。"""
 
-import base64
 import json
 import os
-import secrets
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from imgskim_common import (  # noqa: E402
     EXT_BY_MIME,
+    HOOK_SECONDS,
     MIN_BYTES_RANGE,
     cleanup_cache,
     env_int,
@@ -21,7 +19,6 @@ from imgskim_common import (  # noqa: E402
     private_cache,
     record_stats,
 )
-from imgskim_hook import HOOK_SECONDS, shrink_bytes  # noqa: E402
 
 MIN_B64_LEN = env_int(
     "IMGSKIM_MCP_MIN_B64",
@@ -40,6 +37,8 @@ MCP_BLOCK_TYPES = ("text", "image", "audio", "resource", "resource_link")
 
 def offload(data, mime, cache=None):
     """将图片安全写入私有缓存文件（0600），写入失败绝不回吐 Base64。"""
+    import secrets
+
     try:
         target_cache = cache if cache is not None else private_cache()
         ext = EXT_BY_MIME.get(mime.lower(), ".bin") if isinstance(mime, str) else ".bin"
@@ -56,8 +55,18 @@ def offload(data, mime, cache=None):
     return path
 
 
-def _is_image_block(block):
-    return isinstance(block, dict) and block.get("type") == "image"
+def _is_inline_image(block):
+    """引用不带内联数据，不下载、不落盘，混排时原样保留。"""
+    if not isinstance(block, dict) or block.get("type") != "image":
+        return False
+    source = block.get("source")
+    if isinstance(source, dict) and "data" not in source and "data" not in block:
+        kind = source.get("type")
+        key = "url" if kind == "url" else "file_id" if kind == "file" else None
+        if key and isinstance(source.get(key), str) and source[key].strip():
+            # data: 的图片字节就在 URL 内，offload 不能把它当作远程引用透传。
+            return MODE == "offload" and kind == "url" and source[key].lstrip()[:5].lower() == "data:"
+    return True
 
 
 def _notice(block, message):
@@ -68,7 +77,7 @@ def _notice(block, message):
 
 def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cache_error=False):
     """串行和并发路径使用同一单块失败策略。"""
-    if not _is_image_block(block):
+    if not _is_inline_image(block):
         return block
     try:
         return _process_image(block, no_resize, deadline, offload_cache, offload_cache_error)
@@ -84,6 +93,13 @@ def _process_image(block, no_resize, deadline, offload_cache, offload_cache_erro
     mime_key = "media_type" if anthropic else "mimeType"
     b64 = image.get("data")
     mime = image.get(mime_key)
+    if MODE == "offload" and isinstance(source, dict) and source.get("type") == "url":
+        url = source.get("url")
+        header, _, b64 = url.strip().partition(",") if isinstance(url, str) else ("", "", "")
+        header = header.lower()
+        if not header.startswith("data:image/") or not header.endswith(";base64") or not b64:
+            return _notice(block, "图片 data URL 无效，无法落盘")
+        mime = header[5:].split(";", 1)[0]
     if not isinstance(b64, str) or not b64:
         return _notice(block, "缺少图片数据，无法落盘") if MODE == "offload" else block
 
@@ -95,6 +111,8 @@ def _process_image(block, no_resize, deadline, offload_cache, offload_cache_erro
     shrink = known_mime and len(b64) >= MIN_B64_LEN and not is_env_bypassed()
     if not shrink and MODE != "offload":
         return block
+    import base64
+
     try:
         raw = base64.b64decode(b64, validate=True)
     except ValueError:
@@ -104,6 +122,8 @@ def _process_image(block, no_resize, deadline, offload_cache, offload_cache_erro
 
     result = None
     if shrink and not offload_cache_error:
+        from imgskim_hook import shrink_bytes
+
         result = shrink_bytes(
             raw,
             mime,
@@ -137,7 +157,8 @@ def process_blocks(blocks, no_resize, deadline):
     offload_cache = None
     offload_cache_error = False
     clean_inline = is_truthy_env("IMGSKIM_CACHE_CLEANUP") and not is_env_bypassed()
-    if (MODE == "offload" or clean_inline) and any(_is_image_block(b) for b in blocks):
+    image_indices = [i for i, b in enumerate(blocks) if _is_inline_image(b)]
+    if (MODE == "offload" or clean_inline) and image_indices:
         try:
             offload_cache = private_cache()
             # 每批 MCP 输出仅执行一次按需缓存清理。
@@ -145,9 +166,10 @@ def process_blocks(blocks, no_resize, deadline):
         except OSError:
             offload_cache_error = MODE == "offload"
 
-    image_indices = [i for i, b in enumerate(blocks) if _is_image_block(b)]
     if len(image_indices) <= 1 or MAX_WORKERS <= 1:
         return [shrink_b64_block(block, no_resize, deadline, offload_cache, offload_cache_error) for block in blocks]
+
+    from concurrent.futures import ThreadPoolExecutor
 
     updated = list(blocks)
     workers = min(MAX_WORKERS, len(image_indices))
@@ -179,12 +201,13 @@ def main():
         blocks = response
     else:
         return
-    if not isinstance(blocks, list) or not any(_is_image_block(block) for block in blocks):
+    if not isinstance(blocks, list) or not any(_is_inline_image(block) for block in blocks):
         return
 
     # 原生 MCP 的图片也可能直接放在列表里。Anthropic 图片的内容位于 source 内。
     native_mcp = isinstance(response, dict) or any(
-        _is_image_block(block) and "source" not in block and "data" in block and "mimeType" in block for block in blocks
+        _is_inline_image(block) and "source" not in block and "data" in block and "mimeType" in block
+        for block in blocks
     )
     allowed = CLAUDE_BLOCK_TYPES + MCP_BLOCK_TYPES if native_mcp else CLAUDE_BLOCK_TYPES
     # 避免把未知的类型标签写入会话。先检查整批，再转码或记账。

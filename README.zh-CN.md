@@ -114,7 +114,7 @@ imgskim --doctor codex --home-dir ./sandbox
 | 编码器 | 输出格式 | 直接支持的输入格式 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `cwebp`（推荐） | `.webp` | PNG、JPEG、WebP、TIFF（取决于构建） | 可通过 `brew install webp` 或 `apt install webp` 安装。若构建不支持 TIFF，macOS 会先用 `sips` 解码。 |
-| `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | 缺 `cwebp` 时仅将确认不含透明通道的图片转为 JPEG。有透明通道或探测失败时保留原图（`transparency`）。 |
+| `sips`（macOS 原生） | `.jpg`（或供 `cwebp` 预解码为 PNG） | PNG、JPEG、WebP、GIF、BMP、TIFF、HEIC、HEIF | 缺少 `cwebp` 时，仅将确认不含透明通道的图片转为 JPEG。否则对下列支持的格式尝试用 FFmpeg 的 `libwebp` 编码，失败时保留原图。 |
 | `ffmpeg`（Linux/macOS 回退） | `.webp` | PNG、JPEG、WebP、GIF、BMP、TIFF | 先校验图片头魔数，再以 `-nostdin -protocol_whitelist file` 和显式图片解复用器调用，仅允许本地图片输入。 |
 
 > **Linux 说明**　Linux 上无 macOS `sips`，`cwebp` 可直出 PNG/JPEG/WebP，具备 WebP 编码能力的 `ffmpeg` 可补充处理 GIF/BMP/TIFF。HEIC/HEIF 在缺少 `sips` 时会安全返回 `reason: "unsupported_format"`，绝不修改原图。
@@ -128,6 +128,7 @@ imgskim screenshot.png --json
 
 # 批量文件/目录、dry-run 预览与安全输出目录
 imgskim ./screenshots --recursive --dry-run --json
+imgskim ./screenshots --recursive --jobs 4 --json
 imgskim ./screenshots --output-dir ./slim-out
 
 # 诊断与缓存管理
@@ -144,6 +145,10 @@ imgskim --reset-stats --dry-run  # 只检查是否有可重置的统计文件
 imgskim --reset-stats
 ```
 
+`--jobs` 可选 1 到 4，默认 1。批量写入私有缓存时可并行处理，结果按输入顺序返回。单文件、`--dry-run` 和 `--output-dir` 始终串行。同一批次中，缓存键相同的任务会等待前一项发布或撤回副本后再查缓存。MCP 并发数单独配置。
+
+比较并发效果时，在同一台机器上固定输入目录和编码器，分别用 `--jobs 1` 和 `--jobs 4` 测量。冷缓存每次指定新的空 `IMGSKIM_CACHE_DIR`，热缓存先跑一次再复用同一目录。各测 7 次取中位数，同时核对输出顺序、尺寸和副本内容。命中缓存较多时串行可能更快。
+
 ### 何时保留原图
 
 CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5%** 的副本。缩放和命中缓存时也按同一标准判断。原图为 1000 字节时，950 字节的副本可用，951 字节的副本会被拒绝。
@@ -151,6 +156,10 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 候选均未达标时，CLI 返回原路径、原始尺寸和字节数，JSON 中为 `changed=false`、`reason=no_gain`。即使指定 `--output-dir` 也不会输出副本，此时原图长边可能超过目标值。Hook 保留原路径或内联图片，MCP 的 `offload` 模式仍会保存原图。
 
 对支持的扩展名，按文件头识别的格式选择编码器和判断是否跳过小图。JPEG、PNG、WebP 和 TIFF 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_orientation`），无标记或方向 1 可正常转码。遇到多帧 GIF、APNG、动画 WebP、多页 TIFF 或控制信息不完整时保留原图（`animated` 或 `invalid_animation`）。这些检查先于缓存复用。`--no-resize` 和 MCP computer 保持像素尺寸和画面朝向，不保证逐像素无损，也无法控制宿主后续如何显示图片。
+
+HEIC/HEIF 中的图片序列、非零旋转或镜像标记会触发原图保护。`sips` 解码生成的中间 PNG 也会检查方向和动画。使用 FFmpeg 编码时，带 `tRNS` 透明色的 1、2、4 位灰度 PNG 会保留原图，原因标记为 `transparency`。
+
+Claude Read 根据实际载荷大小和图片头中的像素尺寸快速跳过小型 JPEG/WebP。若从文件头前 768 字节无法确定尺寸，则进入完整处理流程。
 
 ### PNG 自适应 WebP 无损回退
 
@@ -179,7 +188,7 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 | `IMGSKIM_AGY_MEDIUM_KEYWORDS` | *(默认列表)* | 独立覆盖 AGY `medium` 档关键词 |
 | `IMGSKIM_EXTRA_KEYWORDS` | *(空)* | 逗号分隔的额外细节关键词（同时作用于细节档与 AGY `medium`） |
 | `IMGSKIM_BYPASS` | `0` | 设为 `1` 时临时旁路 CLI 与 Hook 压缩 |
-| `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时将每张 MCP 图片落盘到私有文件（`0600`） |
+| `IMGSKIM_MCP_MODE` | `shrink` | 设为 `offload` 时将每张内联 MCP 图片落盘到私有文件（`0600`） |
 | `IMGSKIM_MCP_MIN_B64` | `180000` | 单图 Base64 字符数达到下限即参与压缩判断，JPEG 和 WebP 不再另设字节下限。仍须节省至少 5%，不影响落盘 |
 | `IMGSKIM_MCP_LEGACY_OUTPUT` | `0` | 旧版 Claude Code（如 2.1.120）可设为 `1`，让 MCP Hook 只返回 [`updatedMCPToolOutput`](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)。不改变 Read |
 | `IMGSKIM_MCP_CONCURRENCY` | `4` | MCP 多图有界并发数（`1..8`） |
@@ -190,6 +199,8 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 | `IMGSKIM_STATS_DIR` | 私有缓存目录 | 直接指定统计目录，使用其下的 `stats.json` 和 `.stats.lock` |
 
 统计只在开启后本地累计，更新与重置使用同一把锁。仅接受完整、有效的原有聚合格式。遇到同名异构文件、链接或不安全目录时保留原文件、提示冲突，可改用独立私有目录。`--stats` 和 `--reset-stats` 发生冲突时返回非零状态。统计不保存路径、图片或云端费用。调试默认关闭，仅向 stderr 写事件、原因、路径短摘要等，不打印文件名、URI 或异常 MIME 内容。
+
+两种模式均保留远程 URL 和文件 ID 引用，不下载远端图片。`offload` 将 `source.url` 中的 `data:image/…;base64,…` 作为内联图片落盘，解析或写入失败时仅返回脱敏提示。`shrink` 原样保留 URL。无源路径的 MCP 内联图片使用普通档，临时目录名不会触发细节档。
 
 MCP 原生图片无论直接放在列表中，还是放在对象的 `content` 中，都会按原顺序保留同批的 `audio`、`resource` 和 `resource_link`。混合响应中出现未知块类型时，`shrink` 放弃整批改写，`offload` 将未知块替换为文字提示并继续逐张保存。
 
@@ -210,6 +221,8 @@ MCP 原生图片无论直接放在列表中，还是放在对象的 `content` �
 ## 缓存清理
 
 CLI 和 Codex 按路径、内容摘要、尺寸、质量、缩放策略和编码器区分缓存。即使时间和大小不变，换图也会重新处理。读图期间发现源文件变化时保留原路径。新副本与命中副本均核验格式、实际解码、目标尺寸和收益。损坏时在原预算内尝试重建，失败则保留输入。
+
+私有缓存中的 `.verified-v1` 最多保存 256 条校验记录，每条记录仅保存缓存文件名、副本内容、格式、解码器及其文件版本和校验策略的联合摘要。更换解码器后会重新解码。命中时仍核验副本字节、格式、方向、尺寸及体积，完全匹配才复用上次解码结论。缺少记录或索引不可用时重新解码。外部 CLI 返回的副本始终重新解码。
 
 默认情况下，Claude Code 的 `Read` 和 MCP `shrink` 按已授权响应的图片内容和编码参数复用合格副本。内联原图只写入临时目录，私有缓存中的副本可跨会话保留至清理时。显式指定 `IMGSKIM_BIN` 时内联缓存仅本次有效，MCP `offload` 仅保留最终落盘文件。
 

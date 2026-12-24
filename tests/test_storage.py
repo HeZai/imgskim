@@ -119,7 +119,7 @@ class CleanupTests(IsolatedCase):
     @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
     def test_first_cache_user_gets_one_cleanup_even_after_skips(self):
         cache = imgskim_common.private_cache()
-        for name in ("missing.png", "skip.orig.png", "invalid.png"):
+        for name, jobs in (("missing.png", "1"), ("skip.orig.png", "2"), ("invalid.png", "4")):
             first = self.cwd / name
             if name != "missing.png":
                 first.write_bytes(self.png_bytes if "orig" in name else b"bad")
@@ -127,7 +127,7 @@ class CleanupTests(IsolatedCase):
             for file in expired:
                 file.write_bytes(b"expired")
                 os.utime(file, (1, 1))
-            invoke_script(CLI, first, self.local_png, self.local_png, IMGSKIM_CACHE_CLEANUP="1")
+            invoke_script(CLI, first, self.local_png, self.local_png, "--jobs", jobs, IMGSKIM_CACHE_CLEANUP="1")
             self.assertEqual(sum(f.exists() for f in expired), 1)
 
     def test_explicit_clean_reports_delete_and_scan_failures(self):

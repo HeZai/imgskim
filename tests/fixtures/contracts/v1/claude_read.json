@@ -5,6 +5,47 @@
   "source": "Claude Code PostToolUse hook protocol (Read tool image response)",
   "cases": [
     {
+      "name": "small_webp_with_conflicting_size_and_display_dimensions",
+      "requires_webp": true,
+      "input": {
+        "tool_input": {"file_path": "screen.webp"},
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/webp",
+            "base64": "{{WIDE_WEBP_B64}}",
+            "originalSize": 500000,
+            "dimensions": {"displayWidth": 640, "displayHeight": 360}
+          }
+        }
+      },
+      "expect_mime": "image/webp",
+      "expect_dimensions": {"originalWidth": 2560, "originalHeight": 1440, "displayWidth": 1280, "displayHeight": 720}
+    },
+    {
+      "name": "text_response_does_not_rewrite",
+      "input": {"tool_response": {"type": "text", "file": {"content": "说明"}}},
+      "expect_empty": true
+    },
+    {
+      "name": "png_with_incorrect_lossy_metadata_uses_real_image",
+      "requires_webp": true,
+      "input": {
+        "tool_input": {"file_path": "photo.jpg"},
+        "tool_response": {
+          "type": "image",
+          "file": {
+            "type": "image/jpeg",
+            "base64": "{{PNG_B64}}",
+            "originalSize": 2048,
+            "dimensions": {"originalWidth": 320, "originalHeight": 180}
+          }
+        }
+      },
+      "expect_mime": "image/webp",
+      "expect_dimensions": {"displayWidth": 1280, "displayHeight": 144}
+    },
+    {
       "name": "unknown_mime_passes_through",
       "input": {
         "tool_input": {
@@ -51,7 +92,7 @@
       "expect_empty": true
     },
     {
-      "name": "small_webp_with_trusted_dims_skips_fast",
+      "name": "invalid_webp_base64_preserves_response",
       "input": {
         "tool_input": {
           "file_path": "thumb.webp"

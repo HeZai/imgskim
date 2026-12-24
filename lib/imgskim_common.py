@@ -1,13 +1,10 @@
 """CLI 和 Hook 共用的图片规则、私有缓存、诊断与本地统计。"""
 
-import getpass
-import hashlib
 import json
 import os
 import re
 import stat
 import sys
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -36,6 +33,8 @@ EXT_BY_MIME["image/jpg"] = ".jpg"
 
 DEFAULT_DETAIL_KEYWORDS = ("contact", "sheet", "grid", "sprite", "review", "delivery", "compare", "diff")
 ENCODE_SECONDS = 15
+# 示例给 Hook 20 秒。多图共用一次预算，为 CLI 清理和 Hook 输出分别留出时间。
+HOOK_SECONDS = ENCODE_SECONDS + 2
 ENCODERS = ("cwebp", "sips", "ffmpeg")
 
 # 数值型参数的安全范围约束
@@ -55,6 +54,10 @@ LEGACY_ENV_MAP = {
 
 _MANAGED_CACHE_RE = re.compile(r"skim-[0-9a-f]{16}\.(webp|jpg)|mcp-[0-9a-f]{32}\.[a-z]+")
 _CLEANUP_CURSOR_NAME = ".cleanup-cursor"
+_VERIFIED_NAME = ".verified-v1"
+_VERIFIED_HEADER = b"imgskim-v1\n"
+_VERIFIED_LOCK = threading.Lock()
+_VERIFIED_LIMIT = 256
 _STATS_FILENAME = "stats.json"
 _STATS_LOCK_NAME = ".stats.lock"
 _STATS_LOCK = threading.Lock()
@@ -67,6 +70,8 @@ def is_truthy_env(name):
 
 def redact_path(path):
     """只记录短摘要，文件名、查询参数和目录也可能包含敏感数据。"""
+    import hashlib
+
     return hashlib.sha256(str(path).encode("utf-8", errors="replace")).hexdigest()[:8]
 
 
@@ -172,9 +177,8 @@ def has_byte_savings(original_bytes: int, candidate_bytes: int) -> bool:
 
 
 def image_limits(path, *, real_path=None):
-    """根据路径关键词返回档位（detail/normal）、最大长边与编码质量。"""
-    keywords = resolve_keywords("IMGSKIM_DETAIL_KEYWORDS", DEFAULT_DETAIL_KEYWORDS)
-    if matches_keywords(path, keywords, real_path=real_path):
+    """无源路径的内联图片使用普通档，不让临时目录决定尺寸和质量。"""
+    if path is not None and matches_keywords(path, resolve_keywords(), real_path=real_path):
         return (
             "detail",
             env_int("IMGSKIM_DETAIL_MAX_EDGE", 2048, min_value=MAX_EDGE_RANGE[0], max_value=MAX_EDGE_RANGE[1]),
@@ -195,6 +199,8 @@ def _user_tag():
     """生成当前用户的目录隔离标识，非 POSIX 环境安全降级。"""
     if _is_posix():
         return str(os.getuid())
+    import getpass
+
     try:
         user = getpass.getuser()
     except (OSError, KeyError, ImportError):
@@ -359,9 +365,24 @@ def _input_file_ids(paths):
 class BatchInputs:
     """清理和刷新按需共享本批输入的文件身份，包括无法完整确认的结果。"""
 
-    def __init__(self, paths):
+    def __init__(self, paths, *, parallel=False):
         self.paths = paths
         self.cleanup_started = False
+        self.lock = threading.RLock()
+        self._cache_locks = {} if parallel else None
+
+    def cache_lock(self, digest):
+        if self._cache_locks is None:
+            return None
+        with self.lock:
+            return self._cache_locks.setdefault(digest, threading.Lock())
+
+    def cleanup_once(self, cache, source):
+        # 所有工作线程都要等本批清理完成，避免刚复用的过期副本被移除。
+        with self.lock:
+            if not self.cleanup_started:
+                self.cleanup_started = True
+                cleanup_cache(cache, source, protected_paths=self)
 
     @cached_property
     def file_ids(self):
@@ -369,10 +390,56 @@ class BatchInputs:
 
 
 def _protected_ids(source, paths):
-    protected = paths.file_ids if isinstance(paths, BatchInputs) else _input_file_ids(paths)
-    if protected is not None and source is not None:
-        protected.add((source.st_dev, source.st_ino))
+    if isinstance(paths, BatchInputs):
+        with paths.lock:
+            protected = paths.file_ids
+    else:
+        protected = _input_file_ids(paths)
+    if protected is not None and source is not None and (source.st_dev, source.st_ino) not in protected:
+        return protected | {(source.st_dev, source.st_ino)}
     return protected
+
+
+def _verified_entries(index):
+    """私有索引只记录最近通过解码的副本指纹。遇到同名冲突不读取或覆盖。"""
+    try:
+        st = index.lstat()
+    except FileNotFoundError:
+        return []
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_nlink != 1
+        or st.st_size > len(_VERIFIED_HEADER) + _VERIFIED_LIMIT * 65
+        or (_is_posix() and (st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600))
+    ):
+        raise PermissionError
+    data = index.read_bytes()
+    if not data.startswith(_VERIFIED_HEADER):
+        raise ValueError
+    entries = data[len(_VERIFIED_HEADER) :]
+    if not re.fullmatch(b"(?:[0-9a-f]{64}\n)+", entries):
+        raise ValueError
+    return entries.splitlines()
+
+
+def cache_verified(cache, fingerprint):
+    try:
+        return fingerprint in _verified_entries(cache / _VERIFIED_NAME)
+    except (OSError, ValueError):
+        return False
+
+
+def remember_verified(cache, fingerprint):
+    # 跨进程同时更新可能遗漏记录，未命中时始终重新解码。
+    index = cache / _VERIFIED_NAME
+    try:
+        with _VERIFIED_LOCK:
+            entries = _verified_entries(index)
+            if fingerprint not in entries:
+                entries.append(fingerprint)
+                atomic_write(index, _VERIFIED_HEADER + b"\n".join(entries[-_VERIFIED_LIMIT:]) + b"\n")
+    except (OSError, ValueError):
+        pass
 
 
 def cache_target(cache, digest, extension, source, protected_paths, cached_dimensions):
@@ -395,6 +462,8 @@ def cache_target(cache, digest, extension, source, protected_paths, cached_dimen
         protected = _protected_ids(source, protected_paths)
         if owned and protected is not None and (current.st_dev, current.st_ino) not in protected:
             return target, 0, None
+        import hashlib
+
         digest = hashlib.sha256(digest.encode("ascii")).hexdigest()[:16]
 
 
@@ -404,10 +473,6 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
     注意：由于 os.scandir 无法按偏移量随机 seek，跳过 offset 项时仍需枚举前缀目录项（不调用 stat）；
     IMGSKIM_CACHE_SCAN_LIMIT / max_scan 限制的是单次对受管文件执行 stat() 检查的数量，而非目录枚举总项数。
     """
-    if isinstance(protected_paths, BatchInputs):
-        if protected_paths.cleanup_started:
-            return 0
-        protected_paths.cleanup_started = True
     if not is_truthy_env("IMGSKIM_CACHE_CLEANUP"):
         return 0
     try:
@@ -433,12 +498,13 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
     try:
         with os.scandir(cache) as entries:
             for entry in entries:
+                # 游标只对受管图片计数，索引和清理游标自身的原子替换不能挤走下一张图片。
+                if not _is_managed_cache_name(entry.name):
+                    continue
                 if seen < offset:
                     seen += 1
                     continue
                 seen += 1
-                if not _is_managed_cache_name(entry.name):
-                    continue
                 stat_calls += 1
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -488,7 +554,7 @@ def cache_status(cache=None):
         info["exists"] = True
         with os.scandir(target) as entries:
             for entry in entries:
-                if entry.name in (_CLEANUP_CURSOR_NAME, _STATS_FILENAME, _STATS_LOCK_NAME):
+                if entry.name in (_CLEANUP_CURSOR_NAME, _VERIFIED_NAME, _STATS_FILENAME, _STATS_LOCK_NAME):
                     continue
                 try:
                     est = entry.stat(follow_symlinks=False)
@@ -681,6 +747,8 @@ def _update_stats_unlocked(target_dir, result):
 
 def atomic_write(target, content):
     """在目标目录独占创建 0600 临时文件，失败时只收回本次写入。"""
+    import tempfile
+
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
