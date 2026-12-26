@@ -7,7 +7,15 @@ import stat
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
-from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_extension, image_limits, is_remote_or_uri  # noqa: E402
+from imgskim_common import (  # noqa: E402
+    MIME_BY_EXT,
+    bypass,
+    debug_log,
+    image_extension,
+    image_limits,
+    is_remote_or_uri,
+    strip_extended_drive_prefix,
+)
 
 
 def _is_truthy(val):
@@ -22,6 +30,10 @@ def _is_truthy(val):
 
 def _is_within_cwd(cwd_real, target_real):
     """判断规范化后的真实路径是否严格位于 cwd 内。"""
+    if os.name == "nt":
+        # 仅统一边界比较时的盘符写法，文件操作仍使用原始长路径。
+        cwd_real = os.path.normcase(os.path.normpath(strip_extended_drive_prefix(cwd_real)))
+        target_real = os.path.normcase(os.path.normpath(strip_extended_drive_prefix(target_real)))
     try:
         return os.path.commonpath([cwd_real, target_real]) == cwd_real
     except ValueError:

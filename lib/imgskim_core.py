@@ -8,8 +8,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 
@@ -99,24 +100,39 @@ def find_ffmpeg():
     return find_executable("ffmpeg")
 
 
+def find_dwebp():
+    return find_executable("dwebp")
+
+
 class _Codecs:
     """单次调用或整个批次共享查找结果，下一次调用重新识别 PATH。"""
 
-    @cached_property
+    def __init__(self):
+        self._paths = {}
+        self._lock = threading.Lock()
+
+    def _lookup(self, find):
+        # 首次查找和写入在同一把批次锁内完成，也缓存未安装的结果。
+        with self._lock:
+            if find not in self._paths:
+                self._paths[find] = find()
+            return self._paths[find]
+
+    @property
     def sips(self):
-        return find_sips()
+        return self._lookup(find_sips)
 
-    @cached_property
+    @property
     def cwebp(self):
-        return find_cwebp()
+        return self._lookup(find_cwebp)
 
-    @cached_property
+    @property
     def ffmpeg(self):
-        return find_ffmpeg()
+        return self._lookup(find_ffmpeg)
 
-    @cached_property
+    @property
     def dwebp(self):
-        return find_executable("dwebp")
+        return self._lookup(find_dwebp)
 
 
 def detect_image_format(path):
@@ -936,7 +952,7 @@ def run_doctor(repo_root=None):
     if ffmpeg and not ffmpeg_ok:
         warnings.append("FFmpeg 未通过 WebP 试编码，请检查构建选项")
     if os.environ.get("IMGSKIM_BIN") and not (cwebp or sips or ffmpeg):
-        if find_executable("dwebp"):
+        if find_dwebp():
             warnings.append("仅能解码 IMGSKIM_BIN 返回的 WebP，JPEG 和 PNG 将保留原图")
         else:
             warnings.append("无法解码验证 IMGSKIM_BIN 的输出，Hook 将保留原图。请在本机安装 webp 或 FFmpeg")

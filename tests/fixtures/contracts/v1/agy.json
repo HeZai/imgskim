@@ -5,6 +5,26 @@
   "source": "Antigravity (AGY) PreToolUse hook protocol (read_file / view_file)",
   "cases": [
     {
+      "name": "windows_extended_cwd_accepts_relative_image",
+      "requires_windows": true,
+      "input": {"cwd": "\\\\?\\{{CWD}}", "toolCall": {"args": {"Path": "{{LOCAL_PNG}}"}}},
+      "expect_decision": "allow",
+      "expect_resolution": "low"
+    },
+    {
+      "name": "windows_extended_image_under_regular_cwd",
+      "requires_windows": true,
+      "input": {"cwd": "{{CWD}}", "toolCall": {"args": {"AbsolutePath": "{{LONG_PNG}}"}}},
+      "expect_decision": "allow",
+      "expect_resolution": "low"
+    },
+    {
+      "name": "windows_extended_unc_does_not_override_resolution",
+      "input": {"toolCall": {"args": {"Path": "\\\\?\\UNC\\localhost\\share\\screen.png"}}},
+      "expect_decision": "allow",
+      "expect_no_overwrite": true
+    },
+    {
       "name": "unc_target_does_not_override_resolution",
       "input": {"toolCall": {"args": {"Path": "\\\\example.invalid\\share\\screen.png"}}},
       "expect_decision": "allow",

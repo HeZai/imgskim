@@ -172,7 +172,9 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 
 ### Orientation and animation
 
-The CLI and Codex accept an explicit image symlink such as `screen.png` pointing to an extensionless file. Directory scans still skip symlinks. Codex only processes targets inside the working directory. Both Codex and AGY skip UNC paths and URIs before resolving them.
+The CLI and Codex accept an explicit image symlink such as `screen.png` pointing to an extensionless file. Directory scans still skip symlinks. When you set `IMGSKIM_BIN`, Codex passes the checked real path to the external program and supplies the image suffix via `_IMGSKIM_EXTENSION_HINT`. The bundled CLI supports this hint.
+
+Codex only processes targets inside the working directory. On Windows, Codex and AGY accept extended local drive paths such as `\\?\C:\repo\screen.png`. Both hooks skip UNC paths (including `\\?\UNC\`) and URIs before resolving them.
 
 For supported file extensions, the detected file format determines encoder selection and the small-image check. JPEG, PNG, WebP and TIFF images with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged images remain eligible. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
 

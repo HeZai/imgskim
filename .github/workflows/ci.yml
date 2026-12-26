@@ -114,3 +114,6 @@ jobs:
           cwebp -version
           dwebp -version
           python -m unittest discover -s tests -p test_batch_and_hooks.py -v
+
+      - name: 验证 Windows 本地长路径与 UNC 等 Hook 契约
+        run: python -m unittest discover -s tests -p test_contracts.py -k test_contract_fixtures -v

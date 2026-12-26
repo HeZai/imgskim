@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 from contextlib import redirect_stdout
@@ -35,6 +36,12 @@ def load_hook(script):
 
 
 class HookBoundaryTests(IsolatedCase):
+    def test_extended_drive_paths_are_local_but_device_and_unc_paths_are_not(self):
+        for path in (r"\\?\C:\repo\screen.png", r"\\?\d:\repo", r"C:\repo", "D:/repo"):
+            self.assertFalse(imgskim_common.is_remote_or_uri(path), path)
+        for path in (r"\\?\UNC\localhost\share\a.png", r"\\.\UNC\localhost\share", r"\\?\C:relative", r"\\?\device"):
+            self.assertTrue(imgskim_common.is_remote_or_uri(path), path)
+
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_native_hook_processes_accept_local_files_and_ignore_unc(self):
         for name in (
@@ -104,6 +111,40 @@ class HookBoundaryTests(IsolatedCase):
         self.local_png.symlink_to(outside)
         self.assertFalse(invoke_script(CODEX, payload=payload).stdout)
 
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_external_cli_keeps_extension_and_checked_target_when_alias_changes(self):
+        blob = self.cwd / "blob"
+        self.local_png.rename(blob)
+        self.local_png.symlink_to(blob)
+        payload = {"cwd": str(self.cwd), "tool_input": {"path": self.local_png.name}}
+        default = json.loads(invoke_script(CODEX, payload=payload).stdout)
+        os.environ["IMGSKIM_BIN"] = str(CLI)
+        self.assertEqual(json.loads(invoke_script(CODEX, payload=payload).stdout), default)
+        self.assertEqual(json.loads(invoke_script(CLI, blob, "--json").stdout)["reason"], "not_image")
+
+        # 在启动真实 CLI 的最后一刻改指链接，旧路径不能再参与读取。
+        outside = self.root / "outside.png"
+        outside.write_bytes(b"outside")
+        check_output = subprocess.check_output
+        hook = load_hook(CODEX)
+
+        def redirect_alias(cmd, **options):
+            self.assertIn(str(blob), cmd)
+            self.assertNotIn(str(self.local_png), cmd)
+            self.local_png.unlink()
+            self.local_png.symlink_to(outside)
+            return check_output(cmd, **options)
+
+        with (
+            patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+            redirect_stdout(io.StringIO()) as out,
+            patch.object(subprocess, "check_output", side_effect=redirect_alias) as run,
+        ):
+            hook.main()
+        run.assert_called_once()
+        self.assertEqual(json.loads(out.getvalue()), default)
+        self.assertEqual(outside.read_bytes(), b"outside")
+
     def test_shrink_normalizes_whitespace_before_threshold(self):
         data = b64(self.png_bytes)
         block = {"type": "image", "mimeType": "image/png", "data": data[:76] + "\r\n" + data[76:] + "\n"}
@@ -162,6 +203,64 @@ class HookBoundaryTests(IsolatedCase):
 
 
 class BatchTests(IsolatedCase):
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_index_flush_rejects_replaced_or_unsafe_cache_directory(self):
+        for kind in ("symlink", "replacement", "permissions"):
+            if kind == "permissions" and os.name != "posix":
+                continue
+            with self.subTest(kind=kind), patch.dict(os.environ, IMGSKIM_CACHE_DIR=str(self.root / kind)):
+                self._check_replaced_cache(kind)
+
+    def _check_replaced_cache(self, kind):
+        original = imgskim_core.slim_image
+        cache = imgskim_common.private_cache()
+        previous = cache.with_name("previous")
+
+        def swap_after_first(path, **kwargs):
+            result = original(path, **kwargs)
+            if not previous.exists():
+                self.assertTrue(result["changed"])
+                if kind == "permissions":
+                    cache.chmod(0o755)
+                    return result
+                cache.rename(previous)
+                if kind == "symlink":
+                    target = cache.with_name("target")
+                    target.mkdir(mode=0o700)
+                    cache.symlink_to(target, target_is_directory=True)
+                else:
+                    cache.mkdir(mode=0o700)
+            return result
+
+        with patch.object(imgskim_core, "slim_image", side_effect=swap_after_first):
+            inputs = [self.local_png, self.local_png] if kind == "symlink" else [self.local_png]
+            results = imgskim_core.batch_slim_images(inputs)
+        if kind == "symlink":
+            self.assertEqual(results[1]["reason"], "unsafe_cache")
+        self.assertFalse((cache / ".verified-v1").exists())
+
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_parallel_batch_looks_up_each_codec_once(self):
+        files = []
+        for i in range(16):
+            image = self.cwd / f"frame{i}.png"
+            image.write_bytes(make_png(120 + i, 80))
+            files.append(image)
+        find = imgskim_core.find_executable
+
+        def slow_lookup(*args, **kwargs):
+            # 查找期间让其他工作线程也进入同一批次的首次访问。
+            time.sleep(0.02)
+            return find(*args, **kwargs)
+
+        with patch.object(imgskim_core, "find_executable", side_effect=slow_lookup) as lookup:
+            results = imgskim_core.batch_slim_images(files, jobs=4)
+        self.assertTrue(all(item["changed"] for item in results))
+        names = [call.args[0] for call in lookup.call_args_list]
+        self.assertIn("cwebp", names)
+        self.assertIn("dwebp", names)
+        self.assertEqual(len(names), len(set(names)), names)
+
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_index_and_stats_are_shared_without_stale_codec_or_image(self):
         os.environ["IMGSKIM_STATS"] = "1"

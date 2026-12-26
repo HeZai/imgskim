@@ -157,7 +157,9 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 
 候选均未达标时，CLI 返回原路径、原始尺寸和字节数，JSON 中为 `changed=false`、`reason=no_gain`。即使指定 `--output-dir` 也不会输出副本，此时原图长边可能超过目标值。Hook 保留原路径或内联图片，MCP 的 `offload` 模式仍会保存原图。
 
-CLI 和 Codex 支持通过带图片扩展名的软链接显式读取无扩展名的目标。目录扫描仍跳过软链接。Codex 只处理工作目录内的目标，Codex 与 AGY 都会在解析路径前跳过 UNC 路径和 URI。
+CLI 和 Codex 支持通过带图片扩展名的软链接（如 `screen.png`）显式读取无扩展名的目标。目录扫描仍跳过软链接。指定 `IMGSKIM_BIN` 时，Codex 会把已校验的真实路径传给外部程序，并通过 `_IMGSKIM_EXTENSION_HINT` 传递图片后缀。本版 CLI 支持该提示。
+
+Codex 只处理工作目录内的目标。Windows 上，Codex 和 AGY 支持本地扩展盘符路径（如 `\\?\C:\repo\screen.png`），会在解析路径前跳过 UNC 路径（包括 `\\?\UNC\`）和 URI。
 
 对支持的扩展名，按文件头识别的格式选择编码器和判断是否跳过小图。JPEG、PNG、WebP 和 TIFF 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_orientation`），无标记或方向 1 可正常转码。遇到多帧 GIF、APNG、动画 WebP、多页 TIFF 或控制信息不完整时保留原图（`animated` 或 `invalid_animation`）。这些检查先于缓存复用。`--no-resize` 和 MCP computer 保持像素尺寸和画面朝向，不保证逐像素无损，也无法控制宿主后续如何显示图片。
 

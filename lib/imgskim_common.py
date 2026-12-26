@@ -122,9 +122,14 @@ def validate_int_range(value, name, *, min_value=None, max_value=None):
     return value
 
 
+def strip_extended_drive_prefix(path):
+    """仅去掉 Windows 本地绝对盘符的扩展前缀，UNC 和其他设备路径保持不变。"""
+    return path[4:] if re.match(r"^\\\\\?\\[A-Za-z]:\\", path) else path
+
+
 def is_remote_or_uri(path):
     """先按字符串排除网络路径与 URI，避免规范化 UNC 路径时触发网络访问。"""
-    text = path.strip()
+    text = strip_extended_drive_prefix(path.strip())
     if text.startswith(("//", "\\\\", "/\\", "\\/")):
         return True
     # 单字母盘符后接冒号是 Windows 本地路径。
@@ -309,6 +314,7 @@ def _check_private_dir(target, purpose):
     st = target.lstat()
     if not stat.S_ISDIR(st.st_mode) or (_is_posix() and (st.st_uid != os.getuid() or st.st_mode & 0o077)):
         raise PermissionError(f"不安全的{purpose}目录：{target}")
+    return st
 
 
 def private_cache(cache_dir=None):
@@ -386,7 +392,7 @@ class BatchInputs:
 
     def __init__(self, paths, *, parallel=False):
         self.paths = paths
-        self.cleanup_started = False
+        self._cache_identity = None
         self.lock = threading.RLock()
         self._cache_locks = {} if parallel else None
         self._verified = {}
@@ -406,8 +412,10 @@ class BatchInputs:
                 self._verified[cache].add(fingerprint)
 
     def flush_verified(self):
+        if self._cache_identity is None:
+            return
         for cache, fingerprints in self._pending.items():
-            _merge_verified(cache, fingerprints)
+            _merge_verified(cache, fingerprints, expected_dir=self._cache_identity)
 
     def cache_lock(self, digest):
         if self._cache_locks is None:
@@ -418,8 +426,8 @@ class BatchInputs:
     def cleanup_once(self, cache, source):
         # 所有工作线程都要等本批清理完成，避免刚复用的过期副本被移除。
         with self.lock:
-            if not self.cleanup_started:
-                self.cleanup_started = True
+            if self._cache_identity is None:
+                self._cache_identity = _check_private_dir(cache, "缓存")
                 cleanup_cache(cache, source, protected_paths=self)
 
     @cached_property
@@ -480,16 +488,23 @@ def remember_verified(cache, fingerprint, batch=None):
         _merge_verified(cache, (fingerprint,))
 
 
-def _merge_verified(cache, fingerprints):
+def _merge_verified(cache, fingerprints, *, expected_dir=None):
     # 提交前重新核验文件归属并合入最新记录。跨进程竞争最多导致下次重新解码。
     index = cache / _VERIFIED_NAME
     try:
         with _VERIFIED_LOCK:
+            # 延迟写回期间，原路径可能已经指向另一个权限同样合法的目录。
+            if expected_dir is not None:
+                _check_cache_root(cache.parent)
+                if not os.path.samestat(expected_dir, _check_private_dir(cache, "缓存")):
+                    return
             entries = dict.fromkeys(_verified_entries(index))
             count = len(entries)
             entries.update(dict.fromkeys(fingerprints))
             if len(entries) > count:
                 recent = list(entries)[-_VERIFIED_LIMIT:]
+                if expected_dir is not None and not os.path.samestat(expected_dir, _check_private_dir(cache, "缓存")):
+                    return
                 atomic_write(index, _VERIFIED_HEADER + b"\n".join(recent) + b"\n")
     except (OSError, ValueError):
         pass

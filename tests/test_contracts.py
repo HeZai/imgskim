@@ -109,6 +109,13 @@ class ContractAndRegressionTests(IsolatedCase):
             "{{LOCAL_PNG_ABS}}": str(self.local_png),
             "{{PNG_B64}}": b64(self.png_bytes),
         }
+        if os.name == "nt":
+            (self.cwd / "subdir").mkdir()
+            long_png = Path("\\\\?\\" + str(self.cwd)) / ("a" * 120) / ("b" * 120) / "screen.png"
+            long_png.parent.mkdir(parents=True)
+            long_png.write_bytes(self.png_bytes)
+            self.assertGreater(len(str(long_png)), 260)
+            placeholders["{{LONG_PNG}}"] = str(long_png)
         if HAS_WEBP:
             source = self.cwd / "wide.png"
             webp = self.cwd / "wide.webp"
@@ -129,6 +136,8 @@ class ContractAndRegressionTests(IsolatedCase):
             self.assertTrue(hook_script.is_file())
 
             for case in spec["cases"]:
+                if case.get("requires_windows") and os.name != "nt":
+                    continue
                 if case.get("requires_webp") and not HAS_WEBP:
                     continue
                 with self.subTest(fixture=str(fixture_path.relative_to(FIXTURES)), case=case["name"]):
