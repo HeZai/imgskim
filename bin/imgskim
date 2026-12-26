@@ -294,6 +294,7 @@ def main(argv=None):
     if len(args.paths) == 1 and not Path(args.paths[0]).is_dir():
         res = slim_image(
             args.paths[0],
+            extension_hint=os.environ.get("_IMGSKIM_EXTENSION_HINT"),
             max_edge=args.max_edge,
             quality=args.quality,
             min_bytes=args.min_bytes,

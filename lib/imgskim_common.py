@@ -9,7 +9,6 @@ import threading
 import time
 from contextlib import contextmanager
 from functools import cached_property
-from pathlib import Path
 
 if sys.platform == "win32":
     import msvcrt
@@ -57,7 +56,7 @@ _CLEANUP_CURSOR_NAME = ".cleanup-cursor"
 _VERIFIED_NAME = ".verified-v1"
 _VERIFIED_HEADER = b"imgskim-v1\n"
 _VERIFIED_LOCK = threading.Lock()
-_VERIFIED_LIMIT = 256
+_VERIFIED_LIMIT = 4096
 _STATS_FILENAME = "stats.json"
 _STATS_LOCK_NAME = ".stats.lock"
 _STATS_LOCK = threading.Lock()
@@ -121,6 +120,25 @@ def validate_int_range(value, name, *, min_value=None, max_value=None):
     if max_value is not None and value > max_value:
         raise ValueError(f"参数 {name} 不能大于 {max_value} / {name} must be <= {max_value}")
     return value
+
+
+def strip_extended_drive_prefix(path):
+    """仅去掉 Windows 本地绝对盘符的扩展前缀，UNC 和其他设备路径保持不变。"""
+    return path[4:] if re.match(r"^\\\\\?\\[A-Za-z]:\\", path) else path
+
+
+def is_remote_or_uri(path):
+    """先按字符串排除网络路径与 URI，避免规范化 UNC 路径时触发网络访问。"""
+    text = strip_extended_drive_prefix(path.strip())
+    if text.startswith(("//", "\\\\", "/\\", "\\/")):
+        return True
+    # 单字母盘符后接冒号是 Windows 本地路径。
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:", text))
+
+
+def image_extension(path, real_path):
+    """仅当目标无扩展名时，允许使用显式输入的图片后缀。"""
+    return (os.path.splitext(real_path)[1] or os.path.splitext(path)[1]).lower()
 
 
 def image_paths(path, *, real_path=None):
@@ -210,6 +228,8 @@ def _user_tag():
 
 def absolute_directory(value):
     """将不存在的用户主目录也按路径错误处理，避免中断 Hook 的失败回退。"""
+    from pathlib import Path
+
     try:
         return Path(value).expanduser().absolute()
     except RuntimeError as exc:
@@ -218,6 +238,8 @@ def absolute_directory(value):
 
 def _default_cache_root():
     """优先使用用户私有缓存根目录，避免共享临时目录冲突。"""
+    from pathlib import Path
+
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
         return absolute_directory(xdg)
@@ -235,6 +257,8 @@ def _default_cache_root():
 
 
 def _temporary_root():
+    from pathlib import Path
+
     # 只读操作不调用会创建探测文件的 tempfile.gettempdir()。
     for name in ("TMPDIR", "TEMP", "TMP"):
         if value := os.environ.get(name):
@@ -290,6 +314,7 @@ def _check_private_dir(target, purpose):
     st = target.lstat()
     if not stat.S_ISDIR(st.st_mode) or (_is_posix() and (st.st_uid != os.getuid() or st.st_mode & 0o077)):
         raise PermissionError(f"不安全的{purpose}目录：{target}")
+    return st
 
 
 def private_cache(cache_dir=None):
@@ -300,7 +325,7 @@ def private_cache(cache_dir=None):
 def _is_managed_cache_name(name):
     if not _MANAGED_CACHE_RE.fullmatch(name):
         return False
-    return Path(name).suffix in MIME_BY_EXT or name.endswith(".bin")
+    return name[name.rfind(".") :] in MIME_BY_EXT or name.endswith(".bin")
 
 
 def _read_cleanup_cursor(cache):
@@ -367,9 +392,30 @@ class BatchInputs:
 
     def __init__(self, paths, *, parallel=False):
         self.paths = paths
-        self.cleanup_started = False
+        self._cache_identity = None
         self.lock = threading.RLock()
         self._cache_locks = {} if parallel else None
+        self._verified = {}
+        self._pending = {}
+
+    def verified(self, cache, fingerprint):
+        # 保留本批首次读取的快照，避免按序重跑时前面的未命中逐个挤掉后面的记录。
+        with self.lock:
+            if cache not in self._verified:
+                self._verified[cache] = _load_verified(cache).union(self._pending.get(cache, ()))
+            return fingerprint in self._verified[cache]
+
+    def remember(self, cache, fingerprint):
+        with self.lock:
+            self._pending.setdefault(cache, {})[fingerprint] = None
+            if cache in self._verified:
+                self._verified[cache].add(fingerprint)
+
+    def flush_verified(self):
+        if self._cache_identity is None:
+            return
+        for cache, fingerprints in self._pending.items():
+            _merge_verified(cache, fingerprints, expected_dir=self._cache_identity)
 
     def cache_lock(self, digest):
         if self._cache_locks is None:
@@ -380,8 +426,8 @@ class BatchInputs:
     def cleanup_once(self, cache, source):
         # 所有工作线程都要等本批清理完成，避免刚复用的过期副本被移除。
         with self.lock:
-            if not self.cleanup_started:
-                self.cleanup_started = True
+            if self._cache_identity is None:
+                self._cache_identity = _check_private_dir(cache, "缓存")
                 cleanup_cache(cache, source, protected_paths=self)
 
     @cached_property
@@ -422,22 +468,44 @@ def _verified_entries(index):
     return entries.splitlines()
 
 
-def cache_verified(cache, fingerprint):
+def _load_verified(cache):
     try:
-        return fingerprint in _verified_entries(cache / _VERIFIED_NAME)
+        return set(_verified_entries(cache / _VERIFIED_NAME))
     except (OSError, ValueError):
-        return False
+        return set()
 
 
-def remember_verified(cache, fingerprint):
-    # 跨进程同时更新可能遗漏记录，未命中时始终重新解码。
+def cache_verified(cache, fingerprint, batch=None):
+    if batch is not None:
+        return batch.verified(cache, fingerprint)
+    return fingerprint in _load_verified(cache)
+
+
+def remember_verified(cache, fingerprint, batch=None):
+    if batch is not None:
+        batch.remember(cache, fingerprint)
+    else:
+        _merge_verified(cache, (fingerprint,))
+
+
+def _merge_verified(cache, fingerprints, *, expected_dir=None):
+    # 提交前重新核验文件归属并合入最新记录。跨进程竞争最多导致下次重新解码。
     index = cache / _VERIFIED_NAME
     try:
         with _VERIFIED_LOCK:
-            entries = _verified_entries(index)
-            if fingerprint not in entries:
-                entries.append(fingerprint)
-                atomic_write(index, _VERIFIED_HEADER + b"\n".join(entries[-_VERIFIED_LIMIT:]) + b"\n")
+            # 延迟写回期间，原路径可能已经指向另一个权限同样合法的目录。
+            if expected_dir is not None:
+                _check_cache_root(cache.parent)
+                if not os.path.samestat(expected_dir, _check_private_dir(cache, "缓存")):
+                    return
+            entries = dict.fromkeys(_verified_entries(index))
+            count = len(entries)
+            entries.update(dict.fromkeys(fingerprints))
+            if len(entries) > count:
+                recent = list(entries)[-_VERIFIED_LIMIT:]
+                if expected_dir is not None and not os.path.samestat(expected_dir, _check_private_dir(cache, "缓存")):
+                    return
+                atomic_write(index, _VERIFIED_HEADER + b"\n".join(recent) + b"\n")
     except (OSError, ValueError):
         pass
 
@@ -498,13 +566,12 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
     try:
         with os.scandir(cache) as entries:
             for entry in entries:
-                # 游标只对受管图片计数，索引和清理游标自身的原子替换不能挤走下一张图片。
-                if not _is_managed_cache_name(entry.name):
-                    continue
-                if seen < offset:
-                    seen += 1
+                # 游标只计图片候选前缀，排除不断替换的索引和游标。续扫后仍严格校验全名。
+                if not entry.name.startswith(("skim-", "mcp-")):
                     continue
                 seen += 1
+                if seen <= offset or not _is_managed_cache_name(entry.name):
+                    continue
                 stat_calls += 1
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -529,6 +596,8 @@ def cleanup_cache(cache, source=None, *, protected_paths=(), max_scan=None, max_
 
 def cache_status(cache=None):
     """统计私有缓存目录中的受管文件数量、体积与过期情况，不修改任何文件。"""
+    from pathlib import Path
+
     info: dict = {
         "dir": None,
         "exists": False,
@@ -577,6 +646,8 @@ def cache_status(cache=None):
 
 def clean_cache_explicit(cache=None, *, all_files=False, ttl_hours=None, dry_run=False):
     """显式安全清理私有缓存中的受管文件，绝不触碰原图、无关文件、软链接或子目录。"""
+    from pathlib import Path
+
     result: dict = {
         "dir": None,
         "removed_files": 0,
@@ -713,6 +784,8 @@ def _load_stats(target):
 
 def read_stats(cache=None):
     """读取聚合快照，目录不存在时不创建文件。"""
+    from pathlib import Path
+
     try:
         target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
         return dict(_load_stats(target), enabled=stats_enabled())
@@ -722,25 +795,26 @@ def read_stats(cache=None):
         return dict(_empty_stats(), error="统计文件冲突或不可读，请检查 IMGSKIM_STATS_DIR")
 
 
-def _update_stats_unlocked(target_dir, result):
+def _update_stats_unlocked(target_dir, results):
     stats_path = target_dir / _STATS_FILENAME
     try:
         data = _load_stats(stats_path)
     except FileNotFoundError:
         data = _empty_stats()
-    data["total_runs"] += 1
-    orig_b = result.get("orig_bytes")
-    new_b = result.get("new_bytes")
-    if result.get("changed") and isinstance(orig_b, int) and isinstance(new_b, int):
-        data["changed_runs"] += 1
-        data["orig_bytes"] += max(0, orig_b)
-        data["new_bytes"] += max(0, new_b)
-        data["saved_bytes"] += max(0, orig_b - new_b)
-        enc = result.get("encoder")
-        if isinstance(enc, str) and enc:
-            if enc not in ENCODERS:
-                enc = "external"
-            data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
+    for result in results:
+        data["total_runs"] += 1
+        orig_b = result.get("orig_bytes")
+        new_b = result.get("new_bytes")
+        if result.get("changed") and isinstance(orig_b, int) and isinstance(new_b, int):
+            data["changed_runs"] += 1
+            data["orig_bytes"] += max(0, orig_b)
+            data["new_bytes"] += max(0, new_b)
+            data["saved_bytes"] += max(0, orig_b - new_b)
+            enc = result.get("encoder")
+            if isinstance(enc, str) and enc:
+                if enc not in ENCODERS:
+                    enc = "external"
+                data["by_encoder"][enc] = data["by_encoder"].get(enc, 0) + 1
     payload = {k: v for k, v in data.items() if k != "enabled"}
     atomic_write(stats_path, json.dumps(payload).encode("utf-8"))
 
@@ -748,6 +822,7 @@ def _update_stats_unlocked(target_dir, result):
 def atomic_write(target, content):
     """在目标目录独占创建 0600 临时文件，失败时只收回本次写入。"""
     import tempfile
+    from pathlib import Path
 
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
@@ -787,19 +862,28 @@ def _stats_lock(directory):
 
 
 def record_stats(result, cache=None):
-    """仅在启用时记录本地聚合数据。统计冲突不影响读图。"""
-    if not stats_enabled() or not isinstance(result, dict):
+    if isinstance(result, dict):
+        record_batch_stats([result], cache)
+
+
+def record_batch_stats(results, cache=None):
+    """每批只对聚合统计加锁和写入一次，统计冲突不影响读图。"""
+    if not results or not stats_enabled():
         return
+    from pathlib import Path
+
     try:
         directory = Path(cache) if cache is not None else private_stats_dir()
         with _stats_lock(directory):
-            _update_stats_unlocked(directory, result)
+            _update_stats_unlocked(directory, results)
     except OSError:
         print("imgskim 未记录统计，请检查统计文件归属及 IMGSKIM_STATS_DIR 权限", file=sys.stderr)
 
 
 def reset_stats(cache=None, *, dry_run=False):
     """只删除已确认归属的统计文件。预览不创建目录或锁文件。"""
+    from pathlib import Path
+
     target = (Path(cache) if cache is not None else stats_dir_path()) / _STATS_FILENAME
     try:
         # 不为缺失或归属未知的文件创建锁。取得锁后按最新快照重新判断。

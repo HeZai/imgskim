@@ -4,14 +4,14 @@
 import json
 import os
 import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
 from imgskim_common import (  # noqa: E402
     DEFAULT_DETAIL_KEYWORDS,
     MIME_BY_EXT,
     bypass,
     image_paths,
+    is_remote_or_uri,
     matches_keywords,
     resolve_keywords,
 )
@@ -57,6 +57,13 @@ def main():
         return
 
     cwd = payload.get("cwd")
+    if (
+        "\0" in img_path
+        or is_remote_or_uri(img_path)
+        or (isinstance(cwd, str) and ("\0" in cwd or is_remote_or_uri(cwd)))
+    ):
+        print('{"decision":"allow"}')
+        return
     resolved = img_path
     if not os.path.isabs(resolved) and isinstance(cwd, str) and cwd.strip():
         resolved = os.path.join(cwd, resolved)

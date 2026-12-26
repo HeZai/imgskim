@@ -50,9 +50,8 @@ def main():
         return
 
     import base64
-    from pathlib import Path
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
     from imgskim_common import EXT_BY_MIME, bypass, debug_log, image_limits, record_stats
 
     # 先校验 MIME，未知格式直接安全放行，不尝试解码。

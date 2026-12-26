@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install and check encoders
         run: |
@@ -37,7 +37,7 @@ jobs:
           cwebp -version
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -49,10 +49,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
@@ -79,3 +79,41 @@ jobs:
 
       - name: Validate install.sh syntax
         run: bash -n scripts/install.sh
+
+  windows:
+    name: Windows Hook and batch tests
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: 校验并解压 Windows WebP 工具
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'webp.zip'
+          $name = 'libwebp-1.6.0-windows-x64'
+          Invoke-WebRequest "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/$name.zip" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '48886f506b21f62e4661f0f4cbfca19800897c385128e8902542d29a950c93f1') {
+            throw 'WebP 压缩包校验失败'
+          }
+          Expand-Archive $archive -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP "$name/bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: 验证 Windows 路径边界、批量缓存与 MCP 图片
+        run: |
+          cwebp -version
+          dwebp -version
+          python -m unittest discover -s tests -p test_batch_and_hooks.py -v
+
+      - name: 验证 Windows 本地长路径与 UNC 等 Hook 契约
+        run: python -m unittest discover -s tests -p test_contracts.py -k test_contract_fixtures -v
