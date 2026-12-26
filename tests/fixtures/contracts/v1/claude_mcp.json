@@ -5,6 +5,21 @@
   "source": "Claude Code PostToolUse hook protocol (MCP ImageContent & Anthropic ImageBlock)",
   "cases": [
     {
+      "name": "shrink_folded_base64_preserves_siblings",
+      "requires_webp": true,
+      "input": {"tool_response": [
+        {"type": "image", "mimeType": "image/png", "data": "\r\n{{PNG_B64}}\n"},
+        {"type": "text", "text": "图注"}
+      ]},
+      "expect_first_type": "image",
+      "expect_first_media_type": "image/webp"
+    },
+    {
+      "name": "shrink_invalid_base64_still_passes_through",
+      "input": {"tool_response": [{"type": "image", "mimeType": "image/png", "data": "\r\n?{{PNG_B64}}"}]},
+      "expect_empty": true
+    },
+    {
       "name": "offload_control_prefixed_data_url_returns_notice",
       "env": {"IMGSKIM_MCP_MODE": "offload"},
       "input": {"tool_response": [{"type": "image", "source": {"type": "url", "url": "\u0001data:image/webp;base64,UklGRg=="}}]},

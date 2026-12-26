@@ -108,6 +108,7 @@ def run_imgskim(
     skip_cleanup=False,
     protected_paths=(),
     track_stats=True,
+    extension_hint=None,
 ):
     """默认进程内复用共享编码核心；显式设置 IMGSKIM_BIN 时保留外部进程调用。"""
     now = time.monotonic()
@@ -152,6 +153,7 @@ def run_imgskim(
             skip_cleanup=skip_cleanup,
             protected_paths=protected_paths,
             track_stats=track_stats,
+            extension_hint=extension_hint,
         )
     except (OSError, ValueError) as exc:
         debug_log("inprocess_imgskim_failed", path=path, error=type(exc).__name__)
@@ -176,31 +178,31 @@ def shrink_bytes(raw, mime, *, source_path=None, no_resize=False, deadline=None,
     reuse_cache = reuse_cache and not os.environ.get("IMGSKIM_BIN")
     try:
         with tempfile.TemporaryDirectory(prefix="imgskim-") as work:
-            with tempfile.NamedTemporaryFile(dir=work, suffix=ext) as source:
+            # Windows 上先关闭句柄，再由图片探测和外部编码器重新打开，退出私有目录时统一清理。
+            with tempfile.NamedTemporaryFile(dir=work, suffix=ext, delete=False) as source:
                 source.write(raw)
-                source.flush()
-                result = run_imgskim(
-                    source.name,
-                    max_edge=max_edge,
-                    quality=quality,
-                    # MCP 已按 Base64 长度筛选，不能再叠加固定的二进制门槛。
-                    min_bytes=200000 if source_path else 0,
-                    no_resize=no_resize,
-                    cache_root=None if reuse_cache else work,
-                    content_digest=hashlib.sha256(raw).digest() if reuse_cache else None,
-                    inline_temp_dir=Path(work) if reuse_cache else None,
-                    deadline=deadline,
-                    skip_cleanup=not source_path,
-                    protected_paths=(source_path,) if source_path else (),
-                    track_stats=False,
-                )
-                if result:
-                    data = Path(result["path"]).read_bytes()
-                    if has_byte_savings(len(raw), len(data)) and isinstance(result.get("mime"), str):
-                        result.update(orig_bytes=len(raw), new_bytes=len(data), tier=tier)
-                        if track_stats:
-                            record_stats(result)
-                        return data, result
+            result = run_imgskim(
+                source.name,
+                max_edge=max_edge,
+                quality=quality,
+                # MCP 已按 Base64 长度筛选，不能再叠加固定的二进制门槛。
+                min_bytes=200000 if source_path else 0,
+                no_resize=no_resize,
+                cache_root=None if reuse_cache else work,
+                content_digest=hashlib.sha256(raw).digest() if reuse_cache else None,
+                inline_temp_dir=Path(work) if reuse_cache else None,
+                deadline=deadline,
+                skip_cleanup=not source_path,
+                protected_paths=(source_path,) if source_path else (),
+                track_stats=False,
+            )
+            if result:
+                data = Path(result["path"]).read_bytes()
+                if has_byte_savings(len(raw), len(data)) and isinstance(result.get("mime"), str):
+                    result.update(orig_bytes=len(raw), new_bytes=len(data), tier=tier)
+                    if track_stats:
+                        record_stats(result)
+                    return data, result
     except OSError:
         pass
     if track_stats:

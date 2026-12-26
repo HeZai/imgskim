@@ -80,6 +80,12 @@ class IsolatedCase(unittest.TestCase):
             {
                 "HOME": str(self.root / "home"),
                 "TMPDIR": str(self.root),
+                # Windows 子进程需要系统目录和可执行文件后缀，仍将用户文件限定在临时目录。
+                **(
+                    {key: os.environ[key] for key in ("SystemRoot", "PATHEXT", "PYTHONUTF8") if key in os.environ}
+                    if os.name == "nt"
+                    else {}
+                ),
                 "PATH": os.environ["PATH"],
                 "IMGSKIM_CACHE_DIR": str(self.cache_dir),
                 "PYTHONDONTWRITEBYTECODE": "1",

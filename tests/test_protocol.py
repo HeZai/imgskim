@@ -106,7 +106,16 @@ class ProtocolTests(IsolatedCase):
         for block in updated[3:]:
             self.assertIn("无法落盘", block["text"])
         self.assertNotIn(data[:76], proc.stdout + proc.stderr)
-        self.assertFalse(invoke_script(MCP, payload=payload, IMGSKIM_MCP_MIN_B64="0").stdout)
+        # shrink 同样接受折行，但不改写 URL、非法字符和纯空白块。
+        self.assertFalse(invoke_script(MCP, payload=payload, IMGSKIM_MCP_MIN_B64=str(len(data) + 1)).stdout)
+        if HAS_WEBP:
+            proc = invoke_script(MCP, payload=payload, IMGSKIM_MCP_MIN_B64=str(len(data)))
+            shrunk = json.loads(proc.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+            self.assertEqual(shrunk[0], images[0])
+            self.assertEqual(shrunk[1]["source"]["media_type"], "image/webp")
+            self.assertEqual(shrunk[2]["mimeType"], "image/webp")
+            self.assertEqual(shrunk[1]["source"]["data"], shrunk[2]["data"])
+            self.assertEqual(shrunk[3:], payload["tool_response"][3:])
 
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_mcp_ignores_temporary_directory_keywords(self):

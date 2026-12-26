@@ -3,15 +3,11 @@
 
 import json
 import os
-import re
 import stat
 import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_limits  # noqa: E402
-
-_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
+from imgskim_common import MIME_BY_EXT, bypass, debug_log, image_extension, image_limits, is_remote_or_uri  # noqa: E402
 
 
 def _is_truthy(val):
@@ -22,17 +18,6 @@ def _is_truthy(val):
     if isinstance(val, int):
         return val != 0
     return False
-
-
-def _is_remote_or_uri(path_text):
-    """识别远程 URL 或 URI 路径，远程目标绝不读取也不生成副本。"""
-    stripped = path_text.strip()
-    if stripped.startswith("//"):
-        return True
-    # Windows 盘符（如 C:\...）不视为 URI，其余 scheme: 统一视为远程/URI 放行。
-    if len(stripped) >= 2 and stripped[0].isalpha() and stripped[1] == ":":
-        return False
-    return bool(_URI_SCHEME_RE.match(stripped))
 
 
 def _is_within_cwd(cwd_real, target_real):
@@ -68,13 +53,13 @@ def main():
     img_path = tool_input.get("path")
     if not isinstance(img_path, str) or not img_path.strip() or "\0" in img_path:
         return
-    if _is_remote_or_uri(img_path):
+    if is_remote_or_uri(img_path):
         debug_log("codex_skip_remote")
         return
 
     # 必须能明确判定有效 cwd，无法判定时让原工具自行授权。
     cwd = payload.get("cwd")
-    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd or not os.path.isdir(cwd):
+    if not isinstance(cwd, str) or not cwd.strip() or "\0" in cwd or is_remote_or_uri(cwd) or not os.path.isdir(cwd):
         debug_log("codex_skip_no_cwd")
         return
 
@@ -94,7 +79,7 @@ def main():
     if not stat.S_ISREG(st.st_mode):
         return
 
-    ext = os.path.splitext(target_real)[1].lower()
+    ext = image_extension(resolved, target_real)
     if ext not in MIME_BY_EXT:
         return
     if bypass(resolved, real_path=target_real):
@@ -104,7 +89,7 @@ def main():
     from imgskim_hook import run_imgskim
 
     _, max_edge, quality = image_limits(resolved, real_path=target_real)
-    res = run_imgskim(target_real, max_edge=max_edge, quality=quality)
+    res = run_imgskim(target_real, max_edge=max_edge, quality=quality, extension_hint=ext)
     if not res:
         return
 

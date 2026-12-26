@@ -7,7 +7,7 @@
 | 普通开发分支推送 | 0 | 不自动运行 CI |
 | PR 创建、重新打开或更新提交 | 3 | 两组 Linux 测试与静态检查，文档改动也执行 |
 | 每次推送到 `main` | 3 | 与 PR 相同，作为发布验证依据 |
-| Actions → CI → Run workflow | 3 | 与 `main` 相同，手动结果不能用于发布 |
+| Actions → CI → Run workflow | 4 | 额外执行 Windows 路径、批处理和 MCP 专项测试，手动结果不能用于发布 |
 | 推送 `v*` 标签 | 0 | 只触发 Release |
 
 同一 PR 的新提交会取消旧运行。每次 `main` 推送和手动运行各自保留。Linux 分别使用 Ubuntu 24.04 与 Python 3.9、Ubuntu latest 与 Python 3.12，先安装并检查 `cwebp` 再执行单测与契约测试（Linux 上预期会跳过需要 macOS `sips` 的 TIFF 回退测试）。静态检查集中执行 Ruff 检查和格式校验、JSON 解析及安装脚本语法检查。

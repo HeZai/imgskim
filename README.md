@@ -172,6 +172,8 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 
 ### Orientation and animation
 
+The CLI and Codex accept an explicit image symlink such as `screen.png` pointing to an extensionless file. Directory scans still skip symlinks. Codex only processes targets inside the working directory. Both Codex and AGY skip UNC paths and URIs before resolving them.
+
 For supported file extensions, the detected file format determines encoder selection and the small-image check. JPEG, PNG, WebP and TIFF images with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged images remain eligible. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
 
 HEIC/HEIF sequences and images with rotation or mirroring keep the original. Intermediate PNGs from `sips` also undergo orientation and animation checks. When using FFmpeg, imgskim keeps the original 1-, 2- or 4-bit grayscale PNG if it contains a `tRNS` transparency key and reports `transparency`.
@@ -202,11 +204,13 @@ Claude Read checks the actual payload length and pixel dimensions in the image h
 | `IMGSKIM_STATS` | `0` | Set to `1` to record local aggregate byte-savings counters only |
 | `IMGSKIM_STATS_DIR` | Private cache directory | Exact directory for `stats.json` and `.stats.lock` |
 
-Collection is opt-in. Updates and resets share a lock. Complete, valid legacy aggregates are accepted. Conflicting files, links and unsafe directories are preserved with a warning. Choose a dedicated private directory to resolve a conflict. Both `--stats` and `--reset-stats` exit nonzero on conflicts. Stats store no paths, images or cloud costs. Debugging is off by default. Events, reasons and short path digests go to stderr without filenames, URIs or arbitrary MIME values.
+Collection is opt-in. Updates and resets share a lock. The CLI writes one aggregate update at the end of each batch and still counts each input separately. Complete, valid legacy aggregates are accepted. Conflicting files, links and unsafe directories are preserved with a warning. Choose a dedicated private directory to resolve a conflict. Both `--stats` and `--reset-stats` exit nonzero on conflicts. Stats store no paths, images or cloud costs. Debugging is off by default. Events, reasons and short path digests go to stderr without filenames, URIs or arbitrary MIME values.
 
 Neither mode fetches remote images. The `shrink` mode leaves URLs and file IDs intact. The `offload` mode passes through only HTTP(S) references and ordinary file IDs. It saves `data:image/…;base64,…` URLs in `source.url` as inline images. Conflicting references, data URLs in file IDs, parse errors and write failures produce only a redacted notice. Inline MCP images use the normal tier regardless of temporary directory names.
 
-The `offload` mode strips ASCII whitespace from Base64 payloads before applying the compression threshold and decoding. This accepts lines wrapped at 76 columns. Strict decoding still rejects other invalid characters.
+Both `shrink` and `offload` strip ASCII whitespace from Base64 payloads before applying the compression threshold and decoding. This accepts lines wrapped at 76 columns. Strict decoding still rejects other invalid characters.
+
+Within one `shrink` response, images with the same whitespace-stripped Base64 data and matching MIME types (case-insensitive) share one transcode. For example, four identical screenshots still produce four blocks in their original order with their own annotations. Savings count each delivered copy. Reuse saves computation only. If conversion fails, each position keeps its own original block. The `offload` mode saves a separate file for every occurrence.
 
 Native MCP images can appear in a list or in an object's `content` array. Both forms preserve `audio`, `resource` and `resource_link` blocks in their original order. For mixed responses with unknown block types, `shrink` skips the entire rewrite. `offload` replaces unknown blocks with text notices and continues saving images.
 
@@ -228,7 +232,7 @@ The following legacy variables continue to work and are flagged by `imgskim --do
 
 The CLI and Codex key local copies by path, content digest, dimensions, quality, resizing policy and encoder. Replacing a file without changing size or timestamps still invalidates the old copy. If a source change is detected during processing, the original path is returned. Both cache hits and fresh candidates must pass format, decoding, dimension and savings checks. A damaged entry is rebuilt within the existing budget or the input is kept.
 
-The private cache keeps up to 256 verification records in `.verified-v1`. Each record stores only a combined digest of the cache filename, encoded bytes, format, decoder identity and file metadata, and verification policy. Switching decoders triggers a fresh decode. An exact match reuses the previous decode after checking the bytes, format, orientation, dimensions and savings. Missing records and unavailable indexes trigger a full decode. Outputs from external CLIs always undergo a fresh decode.
+The private cache keeps up to 4,096 verification records in `.verified-v1`. CLI batches share an index snapshot and merge new records at the end of the batch. Each record stores only a combined digest of the cache filename, encoded bytes, format, decoder identity and file metadata, and verification policy. Switching decoders triggers a fresh decode. An exact match reuses the previous decode after checking the bytes, format, orientation, dimensions and savings. Missing records and unavailable indexes trigger a full decode. Outputs from external CLIs always undergo a fresh decode.
 
 By default, Claude Code `Read` and MCP `shrink` cache qualifying copies by the authorized response bytes and encoding settings. The original inline data is temporary. These private copies can persist across sessions until cleanup. An explicit `IMGSKIM_BIN` uses a temporary inline cache, and MCP `offload` keeps only its saved file.
 

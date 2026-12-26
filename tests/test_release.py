@@ -78,6 +78,9 @@ class WorkflowTests(unittest.TestCase):
         # 按当前工作流的命名步骤和 include 矩阵展开。结构变更时要求同步复核发布门禁。
         jobs = {}
         for block in re.split(r"^  [\w-]+:\s*$", self.workflow.split("\njobs:\n")[1], flags=re.M)[1:]:
+            # 手动专用任务不会在 main 推送时执行，不参与发版门禁。
+            if "    if: github.event_name == 'workflow_dispatch'\n" in block:
+                continue
             name = re.search(r"^    name: (.+)$", block, re.M)[1]
             steps = re.findall(r"^      - name: (.+)$", block, re.M)
             rows = re.findall(r'^          - os: (\S+)\n            python-version: "([^"]+)"$', block, re.M)
@@ -89,6 +92,14 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn(expand(name), jobs)
                 jobs[expand(name)] = [expand(step) for step in steps]
         self.assertEqual(jobs, {name: ["Checkout repository", *steps] for name, steps in REQUIRED.items()})
+
+    def test_workflow_actions_use_immutable_references(self):
+        for workflow in ("ci.yml", "release.yml"):
+            source = (self.root / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            actions = re.findall(r"^\s*(?:- )?uses: (\S+)", source, re.M)
+            self.assertTrue(actions)
+            for action in actions:
+                self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
 
     def test_ci_uses_the_pre_commit_ruff_version(self):
         config = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")

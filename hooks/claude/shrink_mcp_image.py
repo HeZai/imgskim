@@ -6,9 +6,8 @@ import os
 import re
 import sys
 import time
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "lib"))
 from imgskim_common import (  # noqa: E402
     EXT_BY_MIME,
     HOOK_SECONDS,
@@ -18,6 +17,7 @@ from imgskim_common import (  # noqa: E402
     is_env_bypassed,
     is_truthy_env,
     private_cache,
+    record_batch_stats,
     record_stats,
 )
 
@@ -84,116 +84,141 @@ def _notice(block, message):
     return {"type": "text", "text": f"[imgskim：{message}]", **meta}
 
 
-def shrink_b64_block(block, no_resize, deadline, offload_cache=None, offload_cache_error=False):
-    """串行和并发路径使用同一单块失败策略。"""
-    if not _is_inline_image(block):
-        return block
-    try:
-        return _process_image(block, no_resize, deadline, offload_cache, offload_cache_error)
-    except (OSError, TypeError, ValueError):
-        return _notice(block, "图片处理失败，无法落盘") if MODE == "offload" else block
-
-
-def _process_image(block, no_resize, deadline, offload_cache, offload_cache_error):
-    # 同时兼容 Anthropic ImageBlock(source.data) 与 MCP 原始 ImageContent(data)。
+def _image_fields(block):
     source = block.get("source")
-    anthropic = isinstance(source, dict) and source.get("type") == "base64"
-    image = source if anthropic else block
-    mime_key = "media_type" if anthropic else "mimeType"
-    b64 = image.get("data")
-    mime = image.get(mime_key)
-    if MODE == "offload" and isinstance(source, dict) and "url" in source and "file_id" in source:
-        return _notice(block, "图片引用冲突，无法落盘")
-    if MODE == "offload" and isinstance(source, dict) and source.get("type") == "url":
-        url = source.get("url")
-        header, _, b64 = url.lstrip().partition(",") if isinstance(url, str) else ("", "", "")
-        header = header.lower()
-        if not header.startswith("data:image/") or not header.endswith(";base64") or not b64:
-            return _notice(block, "图片 data URL 无效，无法落盘")
-        mime = header[5:].split(";", 1)[0]
-    if MODE == "offload" and isinstance(b64, str):
-        # 折行不计入压缩阈值，其他非法字符仍由严格解码拒绝。
-        b64 = b64.translate(_BASE64_WHITESPACE)
-    if not isinstance(b64, str) or not b64:
-        return _notice(block, "缺少图片数据，无法落盘") if MODE == "offload" else block
+    if isinstance(source, dict) and source.get("type") == "base64":
+        return source, "media_type"
+    return block, "mimeType"
 
-    # 未知图片格式在 shrink 模式下安全放行。
-    known_mime = isinstance(mime, str) and mime.lower() in EXT_BY_MIME
-    if not known_mime and MODE != "offload":
-        return block
 
-    shrink = known_mime and len(b64) >= MIN_B64_LEN and not is_env_bypassed()
-    if not shrink and MODE != "offload":
-        return block
+def _normalized_data(data):
+    # 折行不计入阈值，其他非法字符仍由严格解码拒绝。
+    if not isinstance(data, str):
+        return ""
+    if any(c in data for c in " \t\r\n\v\f"):
+        return data.translate(_BASE64_WHITESPACE)
+    return data
+
+
+def _offload_block(block, no_resize, deadline, cache):
     import base64
 
+    source = block.get("source")
+    image, key = _image_fields(block)
+    mime = image.get(key)
+    data = image.get("data")
+    if isinstance(source, dict) and "url" in source and "file_id" in source:
+        return _notice(block, "图片引用冲突，无法落盘")
+    if isinstance(source, dict) and source.get("type") == "url":
+        url = source.get("url")
+        header, _, data = url.lstrip().partition(",") if isinstance(url, str) else ("", "", "")
+        header = header.lower()
+        if not header.startswith("data:image/") or not header.endswith(";base64") or not data:
+            return _notice(block, "图片 data URL 无效，无法落盘")
+        mime = header[5:].split(";", 1)[0]
+    data = _normalized_data(data)
+    if not data:
+        return _notice(block, "缺少图片数据，无法落盘")
     try:
-        raw = base64.b64decode(b64, validate=True)
+        raw = base64.b64decode(data, validate=True)
     except ValueError:
-        if MODE == "offload":
-            return _notice(block, "图片 Base64 无效，无法落盘")
-        return block
+        return _notice(block, "图片 Base64 无效，无法落盘")
 
+    shrink = (
+        isinstance(mime, str) and mime.lower() in EXT_BY_MIME and len(data) >= MIN_B64_LEN and not is_env_bypassed()
+    )
     result = None
-    if shrink and not offload_cache_error:
+    if shrink and cache is not None:
         from imgskim_hook import shrink_bytes
 
-        result = shrink_bytes(
-            raw,
-            mime,
-            no_resize=no_resize,
-            deadline=deadline,
-            track_stats=MODE != "offload",
-            reuse_cache=MODE != "offload",
-        )
-    if MODE == "offload":
-        # 大小阈值和编码收益只决定是否转码，不影响落盘。
-        data, out_mime = (result[0], result[1]["mime"]) if result else (raw, mime)
-        saved = None if offload_cache_error else offload(data, out_mime, cache=offload_cache)
-        if shrink:
-            record_stats(result[1] if saved and result else {"changed": False})
-        if not saved:
-            return _notice(block, "图片落盘失败，请检查缓存目录权限和剩余空间")
-        return _notice(block, f"图片已保存至 {saved}")
-    if not result:
-        return block
+        result = shrink_bytes(raw, mime, no_resize=no_resize, deadline=deadline, track_stats=False, reuse_cache=False)
+    # 大小阈值和编码收益只决定是否转码，不影响逐块独立落盘。
+    content, out_mime = (result[0], result[1]["mime"]) if result else (raw, mime)
+    saved = offload(content, out_mime, cache=cache) if cache is not None else None
+    if shrink:
+        record_stats(result[1] if saved and result else {"changed": False})
+    if not saved:
+        return _notice(block, "图片落盘失败，请检查缓存目录权限和剩余空间")
+    return _notice(block, f"图片已保存至 {saved}")
 
-    data, info = result
-    out_mime = info.get("mime")
-    if not isinstance(out_mime, str):
-        return block
-    updated = {**image, mime_key: out_mime, "data": base64.b64encode(data).decode("ascii")}
-    return dict(block, source=updated) if anthropic else updated
+
+def _process_groups(process, groups):
+    if len(groups) <= 1 or MAX_WORKERS <= 1:
+        yield from map(process, groups)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(groups))) as pool:
+        yield from pool.map(process, groups)
 
 
 def process_blocks(blocks, no_resize, deadline):
-    """按原始顺序处理块列表：多图时启用有界并发并共享总预算，每批最多清理一次缓存。"""
-    offload_cache = None
-    offload_cache_error = False
-    clean_inline = is_truthy_env("IMGSKIM_CACHE_CLEANUP") and not is_env_bypassed()
-    image_indices = [i for i, b in enumerate(blocks) if _is_inline_image(b)]
-    if (MODE == "offload" or clean_inline) and image_indices:
+    """同一响应共享截止时间与尺寸策略，只有 shrink 复用转码结果。"""
+    indices = [i for i, block in enumerate(blocks) if _is_inline_image(block)]
+    cache = None
+    if indices and (MODE == "offload" or (is_truthy_env("IMGSKIM_CACHE_CLEANUP") and not is_env_bypassed())):
         try:
-            offload_cache = private_cache()
-            # 每批 MCP 输出仅执行一次按需缓存清理。
-            cleanup_cache(offload_cache)
+            cache = private_cache()
+            cleanup_cache(cache)
         except OSError:
-            offload_cache_error = MODE == "offload"
-
-    if len(image_indices) <= 1 or MAX_WORKERS <= 1:
-        return [shrink_b64_block(block, no_resize, deadline, offload_cache, offload_cache_error) for block in blocks]
-
-    from concurrent.futures import ThreadPoolExecutor
+            cache = None
 
     updated = list(blocks)
-    workers = min(MAX_WORKERS, len(image_indices))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            idx: pool.submit(shrink_b64_block, blocks[idx], no_resize, deadline, offload_cache, offload_cache_error)
-            for idx in image_indices
-        }
-        for idx in image_indices:
-            updated[idx] = futures[idx].result()
+    if MODE == "offload":
+
+        def save(i):
+            try:
+                return _offload_block(blocks[i], no_resize, deadline, cache)
+            except (OSError, TypeError, ValueError):
+                return _notice(blocks[i], "图片处理失败，无法落盘")
+
+        for i, notice in zip(indices, _process_groups(save, indices)):
+            updated[i] = notice
+        return updated
+
+    if is_env_bypassed():
+        return blocks
+
+    # 只对符合条件的完整数据分组。大小写和折行不同的等价输入共用一次严格解码。
+    groups = {}
+    for i in indices:
+        image, key = _image_fields(blocks[i])
+        mime = image.get(key)
+        if not isinstance(mime, str) or mime.lower() not in EXT_BY_MIME:
+            continue
+        data = _normalized_data(image.get("data"))
+        if data and len(data) >= MIN_B64_LEN:
+            groups.setdefault((mime.lower(), data), []).append(i)
+
+    def shrink(group):
+        import base64
+
+        mime, data = group
+        try:
+            raw = base64.b64decode(data, validate=True)
+            from imgskim_hook import shrink_bytes
+
+            result = shrink_bytes(raw, mime, no_resize=no_resize, deadline=deadline, track_stats=False)
+        except (OSError, TypeError, ValueError):
+            return None
+        if not result:
+            return None, {"changed": False}
+        return base64.b64encode(result[0]).decode("ascii"), result[1]
+
+    stats = []
+    for positions, result in zip(groups.values(), _process_groups(shrink, groups)):
+        if result is None:
+            continue
+        encoded, info = result
+        stats.extend([info] * len(positions))
+        if encoded is None:
+            continue
+        for i in positions:
+            block = blocks[i]
+            image, key = _image_fields(block)
+            replacement = {**image, key: info["mime"], "data": encoded}
+            updated[i] = replacement if image is block else dict(block, source=replacement)
+    record_batch_stats(stats)
     return updated
 
 

@@ -5,6 +5,11 @@
   "source": "Codex CLI 0.179.0 PreToolUse (view_image) · https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/hooks/schema/generated/pre-tool-use.command.input.schema.json",
   "cases": [
     {
+      "name": "unc_target_passes_through",
+      "input": {"cwd": "{{CWD}}", "tool_input": {"path": "\\\\example.invalid\\share\\screen.png"}},
+      "expect_empty": true
+    },
+    {
       "name": "remote_https_ignored",
       "input": {
         "session_id": "session-1",
