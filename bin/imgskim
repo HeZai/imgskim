@@ -146,7 +146,12 @@ def main(argv=None):
         help="Skip WebP/JPEG files smaller than this when no resize is needed",
     )
     parser.add_argument("--no-resize", action="store_true", help="Transcode only without changing pixel dimensions")
-    parser.add_argument("--recursive", "-r", action="store_true", help="Recursively scan directories in batch mode")
+    parser.add_argument(
+        "--recursive",
+        "-r",
+        action="store_true",
+        help="Scan directories recursively, skipping nested --output-dir trees",
+    )
     parser.add_argument(
         "--jobs",
         type=_ranged_int(1, 4),
@@ -154,7 +159,11 @@ def main(argv=None):
         help="Parallel jobs for private cache batches (1-4, default: 1). Single files, --dry-run and --output-dir run serially",
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without writing files")
-    parser.add_argument("--output-dir", default=None, help="Write compressed copies to a safe directory")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Write copies to a safe directory distinct from any recursive input directory",
+    )
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     parser.add_argument("--debug", action="store_true", help="Emit redacted diagnostics to stderr")
     parser.add_argument(
@@ -308,17 +317,20 @@ def main(argv=None):
             print(res["path"])
         return 0
 
-    results = batch_slim_images(
-        args.paths,
-        max_edge=args.max_edge,
-        quality=args.quality,
-        min_bytes=args.min_bytes,
-        no_resize=args.no_resize,
-        recursive=args.recursive,
-        jobs=args.jobs,
-        dry_run=args.dry_run,
-        output_dir=args.output_dir,
-    )
+    try:
+        results = batch_slim_images(
+            args.paths,
+            max_edge=args.max_edge,
+            quality=args.quality,
+            min_bytes=args.min_bytes,
+            no_resize=args.no_resize,
+            recursive=args.recursive,
+            jobs=args.jobs,
+            dry_run=args.dry_run,
+            output_dir=args.output_dir,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.json:
         print(json.dumps({"count": len(results), "results": results}, ensure_ascii=False))
     else:
