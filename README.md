@@ -133,6 +133,10 @@ imgskim ./screenshots --recursive --dry-run --json
 imgskim ./screenshots --recursive --jobs 4 --json
 imgskim ./screenshots --output-dir ./slim-out
 
+# Preview and repeat an export inside the input tree
+imgskim ./screenshots -r --output-dir ./screenshots/slim --dry-run --json
+imgskim ./screenshots -r --output-dir ./screenshots/slim
+
 # Diagnostics & cache management
 imgskim --doctor --json
 imgskim --cache-status
@@ -146,6 +150,8 @@ imgskim --stats
 imgskim --reset-stats --dry-run
 imgskim --reset-stats
 ```
+
+With `--recursive`, each input scan skips a nested `--output-dir` and its entire subtree. Files named explicitly on the command line are still processed, even inside the output directory. If the output directory is the same as any recursive input directory, imgskim exits with status 2 before writing any files. `--dry-run` uses the same selection and validation rules.
 
 `--jobs` accepts 1 to 4 and defaults to 1. Batch jobs writing to the private cache can run in parallel and return results in input order. Single files, `--dry-run` and `--output-dir` stay serial. Within a batch, jobs sharing a cache key wait for the previous job to publish or retract its copy before checking the cache. MCP concurrency is independent.
 

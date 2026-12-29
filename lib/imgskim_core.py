@@ -39,6 +39,7 @@ from imgskim_common import (
     record_batch_stats,
     record_stats,
     remember_verified,
+    strip_extended_drive_prefix,
     validate_int_range,
 )
 from imgskim_metadata import ffmpeg_png_alpha_safe, preservation_reason, read_lossy_dims
@@ -784,14 +785,33 @@ def slim_image(
     return res
 
 
-def collect_image_inputs(paths, *, recursive=False):
-    """展开文件与目录参数为有序的图片文件路径列表（遍历目录时跳过软链接）。"""
+def _directory_key(path):
+    """只用于目录比较，保留用户输入的路径和输出目录的软链接检查。"""
+    return Path(strip_extended_drive_prefix(os.path.realpath(path)))
+
+
+def collect_image_inputs(paths, *, recursive=False, output_dir=None):
+    """按参数顺序展开图片，递归时跳过输出子树，显式文件不受影响。"""
+    output = _directory_key(os.path.expanduser(output_dir)) if recursive and output_dir is not None else None
     collected = []
     for item in paths:
         p = Path(item)
-        if p.is_dir() and not p.is_symlink():
+        directory = p.is_dir()
+        excluded = None
+        if directory and output is not None:
+            # 目录别名也要先检查，但不改变遍历时的软链接规则。
+            source = _directory_key(p)
+            if output == source:
+                raise ValueError(
+                    "输出目录不能与递归输入目录相同 / --output-dir must differ from each recursive input directory"
+                )
+            if output.is_relative_to(source):
+                excluded = p / output.relative_to(source)
+        if directory and not p.is_symlink():
             if recursive:
                 for root, dirs, files in os.walk(p, followlinks=False):
+                    if excluded is not None and Path(root) == excluded.parent:
+                        dirs[:] = [name for name in dirs if Path(root) / name != excluded]
                     dirs.sort()
                     for name in sorted(files):
                         if os.path.splitext(name)[1].lower() in MIME_BY_EXT:
@@ -827,7 +847,7 @@ def batch_slim_images(
 ):
     """批量处理多个文件或目录，每批最多触发一次缓存清理。"""
     validate_int_range(jobs, "jobs", min_value=1, max_value=4)
-    files = collect_image_inputs(paths, recursive=recursive)
+    files = collect_image_inputs(paths, recursive=recursive, output_dir=output_dir)
     parallel = jobs > 1 and len(files) > 1 and not dry_run and output_dir is None
     protected = BatchInputs(files, parallel=parallel)
     codecs = _Codecs()

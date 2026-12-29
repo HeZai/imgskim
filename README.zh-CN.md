@@ -133,6 +133,10 @@ imgskim ./screenshots --recursive --dry-run --json
 imgskim ./screenshots --recursive --jobs 4 --json
 imgskim ./screenshots --output-dir ./slim-out
 
+# 先预览，再反复导出到输入目录下的子目录
+imgskim ./screenshots -r --output-dir ./screenshots/slim --dry-run --json
+imgskim ./screenshots -r --output-dir ./screenshots/slim
+
 # 诊断与缓存管理
 imgskim --doctor --json
 imgskim --cache-status
@@ -146,6 +150,8 @@ imgskim --stats
 imgskim --reset-stats --dry-run  # 只检查是否有可重置的统计文件
 imgskim --reset-stats
 ```
+
+使用 `--recursive` 时，扫描每个输入目录都会跳过其中的 `--output-dir` 及其全部子目录。命令行单独列出的文件仍会处理，包括输出目录中的文件。如果输出目录与任一递归输入目录相同，imgskim 会在写入前以状态码 2 退出。`--dry-run` 使用相同的选图和校验规则。
 
 `--jobs` 可选 1 到 4，默认 1。批量写入私有缓存时可并行处理，结果按输入顺序返回。单文件、`--dry-run` 和 `--output-dir` 始终串行。同一批次中，缓存键相同的任务会等待前一项发布或撤回副本后再查缓存。MCP 并发数单独配置。
 

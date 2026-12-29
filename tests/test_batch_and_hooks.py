@@ -313,6 +313,80 @@ class BatchTests(IsolatedCase):
                 )
                 self.assertFalse(any(c.args[0].suffix == ".txt" for c in links.call_args_list))
 
+    def test_recursive_preview_prunes_only_the_output_tree(self):
+        out = self.cwd / "album" / "out"
+        peer = out.with_name("out-more") / "peer.png"
+        other = self.root / "other" / "other.png"
+        explicit = out / "nested" / "named.png"
+        for path in (peer, other, explicit, out / "old.png", explicit.with_name("ignored.png")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.png_bytes)
+        args = [self.cwd, other.parent, explicit, "-r", "--dry-run", "--output-dir", out / ".." / "out"]
+        expected = list(map(str, [self.local_png, peer, other, explicit]))
+        preview = json.loads(invoke_script(CLI, *args, "--json").stdout)
+        self.assertEqual(preview["count"], len(expected))
+        self.assertEqual([r["path"] for r in preview["results"]], expected)
+        self.assertEqual(invoke_script(CLI, *args).stdout.splitlines(), expected)
+        self.assertFalse(self.cache_dir.exists())
+
+        # 递归时不进入输出子树，不能等扫描完才过滤结果。
+        with patch("os.scandir", wraps=os.scandir) as scan:
+            imgskim_core.collect_image_inputs([self.cwd], recursive=True, output_dir=out)
+        self.assertNotIn(out, [Path(c.args[0]) for c in scan.call_args_list])
+
+    def test_recursive_output_equal_to_any_input_fails_before_writing(self):
+        other = self.root / "second"
+        other.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(other, target_is_directory=True)
+        for source, out in ((other, other), (other, self.cwd / ".." / "second"), (alias, other)):
+            for flags in ([], ["--json"], ["--dry-run"], ["--dry-run", "--json"]):
+                with self.subTest(source=source, out=out, flags=flags):
+                    proc = invoke_script(CLI, self.cwd, source, "-r", "--output-dir", out, *flags, check=False)
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("--output-dir must differ", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertEqual(list(other.iterdir()), [])
+        self.assertFalse(self.cache_dir.exists())
+
+    def test_recursive_preview_does_not_create_output_or_change_nonrecursive_scan(self):
+        out = self.cwd / "new" / "out"
+        for destination, options in ((out, ["-r"]), (self.cwd, [])):
+            proc = invoke_script(CLI, self.cwd, *options, "--output-dir", destination, "--dry-run")
+            self.assertEqual(proc.stdout.splitlines(), [str(self.local_png)])
+        self.assertFalse(out.parent.exists())
+
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_three_recursive_exports_keep_order_and_do_not_overwrite(self):
+        second = self.cwd / "more" / self.local_png.name
+        second.parent.mkdir()
+        second.write_bytes(make_png(800, 120))
+        out = self.cwd / "export"
+        out.mkdir()
+        existing = out / "screen.webp"
+        existing.write_bytes(b"existing")
+        alias = self.cwd / "alias.png"
+        alias.symlink_to(self.local_png)
+        args = [self.cwd, "--recursive", "--output-dir", out, "--json"]
+        originals = {path: path.read_bytes() for path in (self.local_png, second, existing)}
+        for run in range(3):
+            preview = json.loads(invoke_script(CLI, *args, "--dry-run").stdout)
+            self.assertEqual([r["path"] for r in preview["results"]], [str(self.local_png), str(second)])
+            batch = json.loads(invoke_script(CLI, *args).stdout)
+            self.assertEqual(batch["count"], 2)
+            self.assertEqual([r["orig_dims"] for r in batch["results"]], [[1600, 180], [800, 120]])
+            for result in batch["results"]:
+                path = Path(result["path"])
+                self.assertTrue(result["changed"])
+                self.assertEqual(path.parent, out)
+                self.assertRegex(path.name, r"^screen-[0-9a-f]{8}" + (f"-{run}" if run else "") + r"\.webp$")
+                self.assertNotIn(path, originals)
+                originals[path] = path.read_bytes()
+            self.assertTrue(alias.is_symlink())
+            for path, data in originals.items():
+                self.assertEqual(path.read_bytes(), data)
+
     def test_cleanup_skips_processed_names_before_full_validation(self):
         cache = imgskim_common.private_cache()
         os.environ["IMGSKIM_CACHE_CLEANUP"] = "1"
