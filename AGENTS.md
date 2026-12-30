@@ -1,4 +1,4 @@
-# Repository Guidelines
+# Repository guidelines
 
 ## 目录与模块职责
 
