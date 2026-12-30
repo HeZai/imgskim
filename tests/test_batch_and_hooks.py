@@ -36,6 +36,59 @@ def load_hook(script):
 
 
 class HookBoundaryTests(IsolatedCase):
+    def test_codex_relative_image_requires_a_valid_local_cwd(self):
+        # 进程目录中确实有同名图片，防止误用进程目录时测试仍通过。
+        for cwd in (None, "", ".", str(self.root / "missing"), str(self.local_png), self.cwd.as_uri()):
+            with self.subTest(cwd=cwd):
+                payload = {"cwd": cwd, "tool_input": {"path": self.local_png.name}}
+                self.assertFalse(invoke_script(CODEX, payload=payload, cwd=self.cwd).stdout)
+        self.assertFalse(self.cache_dir.exists())
+
+    def test_codex_skips_unresolved_local_images(self):
+        loop = self.cwd / "loop"
+        loop.symlink_to("loop", target_is_directory=True)
+        missing = self.cwd / "broken.png"
+        missing.symlink_to(self.root / "missing.png")
+        invalid = [loop / self.local_png.name, missing, self.local_png.as_uri()]
+        # 部分文件系统会在访问循环链接前消去上级路径。
+        if not (loop / "..").is_dir():
+            invalid.append(loop / ".." / self.local_png.name)
+        for image in invalid:
+            with self.subTest(image=image):
+                payload = {"cwd": str(self.cwd), "tool_input": {"path": str(image)}}
+                self.assertFalse(invoke_script(CODEX, payload=payload).stdout)
+        self.assertFalse(self.cache_dir.exists())
+
+    def test_regular_file_cannot_be_traversed_as_a_directory(self):
+        note = self.cwd / "note.txt"
+        note.touch()
+        invalid = note / ".."
+        if invalid.is_dir():
+            self.skipTest("当前文件系统会在访问普通文件前消除上级路径")
+        for cwd, image in ((invalid, self.local_png.name), (self.cwd, invalid / self.local_png.name)):
+            with self.subTest(cwd=cwd, image=image):
+                payload = {"cwd": str(cwd), "tool_input": {"path": str(image)}}
+                self.assertFalse(invoke_script(CODEX, payload=payload).stdout)
+        self.assertFalse(self.cache_dir.exists())
+
+    @skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_codex_alias_outside_cwd_keeps_detail_tier_and_original_bypass(self):
+        image = self.root / "home" / "screen.png"
+        image.write_bytes(self.png_bytes)
+        original = image.with_name("screen.orig.png")
+        original.write_bytes(self.png_bytes)
+        alias = self.cwd / "grid.png"
+        alias.symlink_to(image)
+        bypass_alias = self.cwd / "other.png"
+        bypass_alias.symlink_to(original)
+        payload = {"cwd": str(self.cwd), "tool_input": {"path": alias.name}}
+        self.assertFalse(invoke_script(CODEX, payload=payload, IMGSKIM_BYPASS="1").stdout)
+        self.assertFalse(invoke_script(CODEX, payload={"tool_input": {"path": str(bypass_alias)}}).stdout)
+        self.assertFalse(self.cache_dir.exists())
+        output = json.loads(invoke_script(CODEX, payload=payload).stdout)
+        copy = output["hookSpecificOutput"]["updatedInput"]["path"]
+        self.assertEqual(imgskim_core.read_dims(copy, time.monotonic() + 10), (1600, 180))
+
     def test_extended_drive_paths_are_local_but_device_and_unc_paths_are_not(self):
         for path in (r"\\?\C:\repo\screen.png", r"\\?\d:\repo", r"C:\repo", "D:/repo"):
             self.assertFalse(imgskim_common.is_remote_or_uri(path), path)
@@ -109,7 +162,9 @@ class HookBoundaryTests(IsolatedCase):
         outside.write_bytes(self.png_bytes)
         self.local_png.unlink()
         self.local_png.symlink_to(outside)
-        self.assertFalse(invoke_script(CODEX, payload=payload).stdout)
+        output = json.loads(invoke_script(CODEX, payload=payload).stdout)
+        self.assertTrue(Path(output["hookSpecificOutput"]["updatedInput"]["path"]).is_file())
+        self.assertEqual(outside.read_bytes(), self.png_bytes)
 
     @skipUnless(HAS_WEBP, "需要 cwebp")
     def test_external_cli_keeps_extension_and_checked_target_when_alias_changes(self):

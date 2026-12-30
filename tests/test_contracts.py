@@ -41,11 +41,12 @@ def b64(data):
     return base64.b64encode(data).decode("ascii")
 
 
-def invoke_script(script, *args, payload=None, check=True, **env):
+def invoke_script(script, *args, payload=None, check=True, cwd=None, **env):
     stdin_text = None if payload is None else json.dumps(payload)
     proc = subprocess.run(
         [sys.executable, str(script), *(str(a) for a in args)],
         input=stdin_text,
+        cwd=cwd,
         env={**os.environ, **env},
         text=True,
         capture_output=True,
@@ -105,6 +106,7 @@ class ContractAndRegressionTests(IsolatedCase):
     def test_contract_fixtures(self):
         placeholders = {
             "{{CWD}}": str(self.cwd),
+            "{{OTHER_CWD}}": str(self.root / "home"),
             "{{LOCAL_PNG}}": "screen.png",
             "{{LOCAL_PNG_ABS}}": str(self.local_png),
             "{{PNG_B64}}": b64(self.png_bytes),
@@ -220,19 +222,24 @@ class ContractAndRegressionTests(IsolatedCase):
                         self.assertTrue(output["additionalContext"].strip())
                         self.assertNotIn("permissionDecision", output)
 
-    # --- Group 2: Codex boundaries, remote, review_only, symlink escape ---
-    def test_codex_rejects_out_of_cwd_and_symlink_escape(self):
-        outside = self.root / "outside.png"
+    # --- 第 2 组：Codex 本地路径、远程请求和审阅模式 ---
+    @unittest.skipUnless(HAS_WEBP, "需要 cwebp")
+    def test_codex_compresses_local_images_outside_cwd(self):
+        outside = self.root / "附件 图片" / "outside.png"
+        outside.parent.mkdir()
         outside.write_bytes(self.png_bytes)
-        escape_link = self.cwd / "escape.png"
-        escape_link.symlink_to(outside)
-
-        for target in (str(outside), "../outside.png", "escape.png", "file://" + str(self.local_png)):
-            proc = invoke_script(CODEX, payload={"cwd": str(self.cwd), "tool_input": {"path": target}})
-            self.assertEqual(proc.stdout.strip(), "", f"不应改写越界或远程目标：{target}")
-
-        # 确认未生成任何缓存副本
-        self.assertFalse(self.cache_dir.exists())
+        alias = self.cwd / "alias.png"
+        alias.symlink_to(outside)
+        for target in (str(outside), os.path.relpath(outside, self.cwd), alias.name):
+            with self.subTest(target=target):
+                payload = {"cwd": str(self.cwd), "tool_input": {"path": target}}
+                output = invoke_script(CODEX, payload=payload).stdout
+                self.assertTrue(output)
+                result = json.loads(output)["hookSpecificOutput"]
+                self.assertEqual(result["permissionDecision"], "allow")
+                copy = Path(result["updatedInput"]["path"])
+                self.assertLessEqual(copy.stat().st_size, len(self.png_bytes) * 0.95)
+                self.assertEqual(outside.read_bytes(), self.png_bytes)
 
     def test_codex_remote_and_review_only_skip_before_transcode(self):
         spec = importlib.util.spec_from_file_location("shrink_view_image", str(CODEX))

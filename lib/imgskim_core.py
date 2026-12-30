@@ -43,7 +43,7 @@ from imgskim_common import (
 )
 from imgskim_metadata import ffmpeg_png_alpha_safe, preservation_reason, read_lossy_dims
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 FFMPEG_DEMUXER_BY_FORMAT = {
     "png": "png_pipe",
     "jpeg": "mjpeg",
