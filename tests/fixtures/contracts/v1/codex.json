@@ -5,6 +5,31 @@
   "source": "Codex CLI 0.179.0 PreToolUse (view_image) · https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/hooks/schema/generated/pre-tool-use.command.input.schema.json",
   "cases": [
     {
+      "name": "view_image_outside_working_directory",
+      "requires_webp": true,
+      "input": {
+        "cwd": "{{OTHER_CWD}}",
+        "tool_name": "view_image",
+        "tool_input": {"path": "{{LOCAL_PNG_ABS}}", "detail": "original", "environment_id": "local"}
+      },
+      "expect_event": "PreToolUse",
+      "expect_decision": "allow",
+      "expect_updated_input_has_path": true
+    },
+    {
+      "name": "absolute_image_without_cwd",
+      "requires_webp": true,
+      "input": {"tool_name": "view_image", "tool_input": {"path": "{{LOCAL_PNG_ABS}}"}},
+      "expect_event": "PreToolUse",
+      "expect_decision": "allow",
+      "expect_updated_input_has_path": true
+    },
+    {
+      "name": "other_tools_are_ignored",
+      "input": {"cwd": "{{OTHER_CWD}}", "tool_name": "other_view_image", "tool_input": {"path": "{{LOCAL_PNG_ABS}}"}},
+      "expect_empty": true
+    },
+    {
       "name": "windows_extended_cwd_accepts_relative_image",
       "requires_windows": true,
       "requires_webp": true,
@@ -14,19 +39,22 @@
       "expect_updated_input_has_path": true
     },
     {
-      "name": "windows_extended_image_under_regular_cwd",
+      "name": "windows_extended_image_outside_cwd",
       "requires_windows": true,
       "requires_webp": true,
-      "input": {"cwd": "{{CWD}}", "tool_input": {"path": "{{LONG_PNG}}"}},
+      "input": {"cwd": "{{OTHER_CWD}}", "tool_input": {"path": "{{LONG_PNG}}"}},
       "expect_event": "PreToolUse",
       "expect_decision": "allow",
       "expect_updated_input_has_path": true
     },
     {
-      "name": "windows_extended_cwd_rejects_outside_image",
+      "name": "windows_extended_cwd_accepts_outside_image",
       "requires_windows": true,
+      "requires_webp": true,
       "input": {"cwd": "\\\\?\\{{CWD}}\\subdir", "tool_input": {"path": "{{LOCAL_PNG_ABS}}"}},
-      "expect_empty": true
+      "expect_event": "PreToolUse",
+      "expect_decision": "allow",
+      "expect_updated_input_has_path": true
     },
     {
       "name": "windows_extended_unc_is_ignored",
@@ -125,7 +153,7 @@
       "expect_empty": true
     },
     {
-      "name": "missing_cwd_ignored",
+      "name": "relative_image_without_cwd_ignored",
       "input": {
         "tool_input": {
           "path": "{{LOCAL_PNG}}"

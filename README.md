@@ -60,6 +60,12 @@ For manual setup, merge the snippets in [`examples/`](./examples/) and replace `
 - **Antigravity**: `~/.gemini/config/hooks.json` ← [`examples/agy-hooks.json`](./examples/agy-hooks.json)
 - **Chrome DevTools MCP** (recommended alongside hooks): [`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)
 
+### Local images in Codex
+
+The hook can compress local images specified in `view_image` requests, including files outside the project. No extra configuration is needed. Absolute paths work directly. Relative paths use the working directory (`cwd`) from the request. The hook doesn't scan directories or process images embedded in messages.
+
+The hook reads the original before the tool runs and may store a compressed copy in the private local cache. If the hook and Codex have different file permissions, check what the hook can read before enabling it. Originals stay intact. Automatic cache cleanup is off by default.
+
 ### Verify your environment
 
 ```bash
@@ -103,7 +109,7 @@ Each agent supports a different upstream hook protocol. `imgskim` aligns strictl
 | Component | Target & Upstream Hook Scope | What It Does |
 | :--- | :--- | :--- |
 | `bin/imgskim` | Shared CLI (`lib/imgskim_core.py`) | Compresses single files or batches/directories into private copies (or `--output-dir`), with `--dry-run`, `--doctor`, `--cache-status`, `--cache-clean`, `--stats`, and `--init`/`--uninstall`. Originals stay intact. |
-| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` (`view_image`) | Rewrites normalized regular image paths inside `cwd` to slim WebP copies (`permissionDecision: "allow"` paired with `updatedInput`). Ignores remote URLs, `review_only`, out-of-`cwd` paths, and symlink escapes so the original tool handles authorization. |
+| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse` (`view_image`) | Rewrites eligible local image files to slim copies, pairing `permissionDecision: "allow"` with `updatedInput`. Skips remote targets, `review_only`, unresolved paths and relative paths without a valid local `cwd`. |
 | `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse` (`Read`) | Compresses image data returned by an authorized `Read` without re-reading user files from disk. Checks MIME first and fast-skips small JPEG/WebP with trusted dimensions. |
 | `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse` (MCP) | Compresses Base64 MCP images via `updatedToolOutput` with bounded multi-image concurrency (preserving order & shared deadline). Uses `--no-resize` for `computer` tools to preserve click coordinates. |
 | `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | Blocks (or warns on) inline `fullPage` screenshots unless a disk path (`filePath`/`filename`) is passed. |
@@ -174,7 +180,7 @@ The separate [issue #3 reference chart](https://github.com/HeZai/imgskim/issues/
 
 The CLI and Codex accept an explicit image symlink such as `screen.png` pointing to an extensionless file. Directory scans still skip symlinks. When you set `IMGSKIM_BIN`, Codex passes the checked real path to the external program and supplies the image suffix via `_IMGSKIM_EXTENSION_HINT`. The bundled CLI supports this hint.
 
-Codex only processes targets inside the working directory. On Windows, Codex and AGY accept extended local drive paths such as `\\?\C:\repo\screen.png`. Both hooks skip UNC paths (including `\\?\UNC\`) and URIs before resolving them.
+On Windows, Codex and AGY accept extended local drive paths such as `\\?\C:\repo\screen.png`. Both hooks skip UNC paths (including `\\?\UNC\`) and URIs before resolving them.
 
 For supported file extensions, the detected file format determines encoder selection and the small-image check. JPEG, PNG, WebP and TIFF images with EXIF orientation 2–8 or uncertain orientation keep the original (`exif_orientation`). Orientation 1 and untagged images remain eligible. Multi-frame GIFs, APNGs, animated WebPs, multi-page TIFFs and incomplete animation controls keep the input (`animated` or `invalid_animation`) before any cache lookup. `--no-resize` and MCP computer preserve dimensions and orientation. Pixel values may change and clients can apply their own transformations.
 

@@ -60,6 +60,12 @@ Windows 仓库路径含 `$` 或反引号时，安装程序通过 [Claude Code �
 - **Antigravity**：`~/.gemini/config/hooks.json` ← [`examples/agy-hooks.json`](./examples/agy-hooks.json)
 - **Chrome DevTools MCP**（推荐搭配使用）：[`examples/chrome-devtools-mcp.json`](./examples/chrome-devtools-mcp.json)
 
+### Codex 本地图片
+
+Hook 可以压缩 `view_image` 指定的本地图片，包括项目目录外的图片，无需额外配置。绝对路径可直接使用，相对路径以请求中的工作目录（`cwd`）为基准。Hook 不扫描目录，也不处理消息中的内联图片。
+
+Hook 在工具执行前读取原图，可能将压缩副本保存在本地私有缓存中。若 Hook 与 Codex 的文件读取权限不同，请在启用前确认 Hook 可读取的范围。原图保持不变，缓存自动清理默认关闭。
+
 ### 环境自检
 
 ```bash
@@ -103,7 +109,7 @@ imgskim --doctor codex --home-dir ./sandbox
 | 组件 | 适用端与协议范围 | 作用 |
 | :--- | :--- | :--- |
 | `bin/imgskim` | 共享核心 CLI（`lib/imgskim_core.py`） | 支持单文件与批量/目录压缩、`--dry-run`、安全 `--output-dir`、`--doctor`、`--cache-status`/`--cache-clean`、`--stats` 及 `--init`/`--uninstall`，原图零改动。 |
-| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse`（`view_image`） | 仅对 `cwd` 内的规范化普通本地图片转码，合法改写保持 `permissionDecision: "allow"` 与 `updatedInput` 配对；远程 URL、`review_only`、越界或软链接越界、无法判定 `cwd` 时直接放行交由原工具授权。 |
+| `hooks/codex/shrink_view_image.py` | Codex `PreToolUse`（`view_image`） | 将符合条件的本地普通图片文件改写为轻量副本，成对返回 `permissionDecision: "allow"` 与 `updatedInput`。跳过远程目标、`review_only`、无法解析的路径和缺少有效本地 `cwd` 的相对路径。 |
 | `hooks/claude/shrink_read_image.py` | Claude Code `PostToolUse`（`Read`） | 只压缩 `Read` 已获准返回的图片，不重新读取磁盘原文件；先校验 MIME，对含可信尺寸的小 JPEG/WebP 快速跳过。 |
 | `hooks/claude/shrink_mcp_image.py` | Claude Code `PostToolUse`（MCP） | 通过 `updatedToolOutput` 压缩 MCP 返回的 Base64 图片，多图支持有界并发（保序、共享总预算、单图失败回退）；`computer` 类工具自动 `--no-resize` 保持点击坐标不变。 |
 | `hooks/shared/guard_fullpage.py` | Codex & Claude `PreToolUse` | 阻止（或提醒）未传落盘路径（`filePath`/`filename`）的内联 `fullPage` 整页截图。 |
@@ -159,7 +165,7 @@ CLI、Codex 和 Claude Code 只采用实际文件体积比原图**至少减少 5
 
 CLI 和 Codex 支持通过带图片扩展名的软链接（如 `screen.png`）显式读取无扩展名的目标。目录扫描仍跳过软链接。指定 `IMGSKIM_BIN` 时，Codex 会把已校验的真实路径传给外部程序，并通过 `_IMGSKIM_EXTENSION_HINT` 传递图片后缀。本版 CLI 支持该提示。
 
-Codex 只处理工作目录内的目标。Windows 上，Codex 和 AGY 支持本地扩展盘符路径（如 `\\?\C:\repo\screen.png`），会在解析路径前跳过 UNC 路径（包括 `\\?\UNC\`）和 URI。
+Windows 上，Codex 和 AGY 支持本地扩展盘符路径（如 `\\?\C:\repo\screen.png`），会在解析路径前跳过 UNC 路径（包括 `\\?\UNC\`）和 URI。
 
 对支持的扩展名，按文件头识别的格式选择编码器和判断是否跳过小图。JPEG、PNG、WebP 和 TIFF 的 EXIF 方向为 2–8、非法或无法确认时保留原图（`exif_orientation`），无标记或方向 1 可正常转码。遇到多帧 GIF、APNG、动画 WebP、多页 TIFF 或控制信息不完整时保留原图（`animated` 或 `invalid_animation`）。这些检查先于缓存复用。`--no-resize` 和 MCP computer 保持像素尺寸和画面朝向，不保证逐像素无损，也无法控制宿主后续如何显示图片。
 
