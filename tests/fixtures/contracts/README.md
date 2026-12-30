@@ -1,13 +1,13 @@
-# Hook Contract Fixtures (`v1`)
+# Hook contract fixtures for v1
 
-Versioned input/output contract samples for verifying compatibility and safe degradation across all three supported agents:
+This directory contains versioned input and output contract samples that verify compatibility and fallback behavior for Codex, Claude Code, and Antigravity:
 
-| File | Agent / Hook | Upstream Protocol Reference |
+| File | Agent and hook | Upstream protocol reference |
 | :--- | :--- | :--- |
-| `v1/codex.json` | Codex `PreToolUse` (`view_image`) | Codex CLI hooks protocol (`hookSpecificOutput.permissionDecision` + `updatedInput`) |
-| `v1/claude_read.json` | Claude Code `PostToolUse` (`Read`) | Claude Code hooks protocol (`hookSpecificOutput.updatedToolOutput` for image Read response) |
-| `v1/claude_mcp.json` | Claude Code `PostToolUse` (MCP) | Claude Code / MCP `ImageContent` & Anthropic `ImageBlock` (`updatedToolOutput`) |
-| `v1/agy.json` | Antigravity (AGY) `PreToolUse` (`read_file`/`view_file`) | Antigravity hook protocol (`decision` + `overwrite.ImageOptions.MediaResolution`) |
-| `v1/fullpage_guard.json` | Shared `PreToolUse` (`guard_fullpage`) | Claude Code & Codex `PreToolUse` (`deny` / `additionalContext`) |
+| `v1/codex.json` | Codex `PreToolUse` on `view_image` | Codex CLI hooks protocol using `hookSpecificOutput.permissionDecision` and `updatedInput` |
+| `v1/claude_read.json` | Claude Code `PostToolUse` on `Read` | Claude Code hooks protocol using `hookSpecificOutput.updatedToolOutput` for image Read responses |
+| `v1/claude_mcp.json` | Claude Code `PostToolUse` on MCP | Claude Code and MCP `ImageContent` and Anthropic `ImageBlock` using `updatedToolOutput` |
+| `v1/agy.json` | Antigravity `PreToolUse` on `read_file` and `view_file` | Antigravity hook protocol using `decision` and `overwrite.ImageOptions.MediaResolution` |
+| `v1/fullpage_guard.json` | Shared `PreToolUse` on `guard_fullpage` | Claude Code and Codex `PreToolUse` using `deny` and `additionalContext` |
 
-All fixtures include both standard rewrite cases and compatibility/degradation cases (malformed fields, unknown MIME types, missing keys, non-object payloads).
+Every fixture includes standard rewrite cases and fallback cases covering malformed fields, unknown MIME types, missing keys, and non-object payloads.
